@@ -570,6 +570,10 @@ internal class NetServer : INetServer {
         // Deregister the client info handler to prevent leaks when restarting the server
         _packetManager.DeregisterServerConnectionPacketHandler(ServerConnectionPacketId.ClientInfo);
 
+        // Cleared before the clients, so a processing thread that missed the join finds less stale data
+        while (_receivedQueue.TryDequeue(out _)) {
+        }
+
         DisposeAllClients();
 
         // Stop transport AFTER disconnecting clients to ensure we can send disconnect packets
@@ -581,10 +585,8 @@ internal class NetServer : INetServer {
         // Reset client IDs so the next session starts from 0
         NetServerClient.ResetIds();
 
-        // Clean up throttled clients and data that was not processed yet
+        // Clean up throttled clients
         _throttledClients.Clear();
-        while (_receivedQueue.TryDequeue(out _)) {
-        }
     }
 
     /// <summary>
@@ -608,13 +610,22 @@ internal class NetServer : INetServer {
     /// Dispose every client and forget them.
     /// </summary>
     private void DisposeAllClients() {
-        foreach (var client in _clientsById.Values) {
-            TryCleanup(client.Dispose, $"disposing client {client.Id}");
-        }
+        List<NetServerClient> clients;
 
         lock (_clientsLock) {
+            clients = [.._clientsById.Values];
+
+            // Retired like a single removal, so a processing thread that missed the join cannot recreate them
+            foreach (var client in clients) {
+                _retiredTransportClients.AddOrUpdate(client.TransportClient, RetiredMarker);
+            }
+
             _clientsById.Clear();
             _clientsByTransport.Clear();
+        }
+
+        foreach (var client in clients) {
+            TryCleanup(client.Dispose, $"disposing client {client.Id}");
         }
     }
 
