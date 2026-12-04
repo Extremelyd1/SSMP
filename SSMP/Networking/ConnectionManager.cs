@@ -64,7 +64,8 @@ internal abstract class ConnectionManager(
     /// </summary>
     /// <param name="addonPacketInfoDict">The registered addon packet info for the receiving side.</param>
     /// <param name="chunkAddonData">The chunk addon data from the connection packet.</param>
-    /// <returns>The deserialized addon packet data, or null if the addon is unknown.</returns>
+    /// <returns>The deserialized addon packet data, or null if the addon is unknown, the packet ID is out of range or
+    /// the addon created no packet data.</returns>
     protected static IPacketData? ReadAddonChunk(
         Dictionary<byte, AddonPacketInfo> addonPacketInfoDict,
         ChunkAddonData chunkAddonData
@@ -74,7 +75,21 @@ internal abstract class ConnectionManager(
             return null;
         }
 
+        // The packet ID comes from the network, so check it before handing it to addon code
+        if (chunkAddonData.PacketId >= addonPacketInfo.PacketIdSize) {
+            Logger.Warn(
+                $"Received chunked addon payload with invalid packet ID {chunkAddonData.PacketId} " +
+                $"for addon ID {chunkAddonData.AddonId}"
+            );
+            return null;
+        }
+
         var packetData = addonPacketInfo.PacketDataInstantiator.Invoke(chunkAddonData.PacketId);
+        if (packetData == null) {
+            Logger.Warn($"Packet data instantiator of addon ID {chunkAddonData.AddonId} returned null");
+            return null;
+        }
+
         packetData.ReadData(new Packet.Packet(chunkAddonData.Payload));
         return packetData;
     }
