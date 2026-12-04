@@ -113,8 +113,9 @@ internal class ClientConnectionManager : ConnectionManager {
         }
 
         var packetData = connectionPacket.GetPacketData();
-        if (packetData.ContainsKey(ClientConnectionPacketId.ServerInfo)) {
-            PacketManager.HandleClientConnectionPacket(connectionPacket);
+        // Raised on the receiving thread, so the net client knows which connection attempt the answer belongs to
+        if (packetData.TryGetValue(ClientConnectionPacketId.ServerInfo, out var serverInfo)) {
+            OnServerInfoReceived((ServerInfo) serverInfo);
             return;
         }
 
