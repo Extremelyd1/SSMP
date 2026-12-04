@@ -72,6 +72,13 @@ internal class NetServerClient : IDisposable {
     public IEncryptedTransportClient TransportClient { get; }
 
     /// <summary>
+    /// Received data of this client that was not included in a packet object yet. Only used by the server processing
+    /// thread. Kept per client, because the start of a packet from one client must never be joined with data from
+    /// another.
+    /// </summary>
+    public byte[]? LeftoverData;
+
+    /// <summary>
     /// Construct the client with the given transport client.
     /// </summary>
     /// <param name="transportClient">The encrypted transport client.</param>

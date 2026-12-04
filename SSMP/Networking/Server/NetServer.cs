@@ -2,7 +2,6 @@ using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
-using System.Linq;
 using System.Net;
 using System.Threading;
 using SSMP.Api.Server;
@@ -41,6 +40,11 @@ internal class NetServer : INetServer {
     private readonly ConcurrentDictionary<ushort, NetServerClient> _clientsById;
 
     /// <summary>
+    /// Reverse lookup from transport client to net server client, kept in sync with <see cref="_clientsById"/>.
+    /// </summary>
+    private readonly ConcurrentDictionary<IEncryptedTransportClient, NetServerClient> _clientsByTransport;
+
+    /// <summary>
     /// Dictionary for throttling clients by their endpoint.
     /// Maps endpoint to a stopwatch tracking their last connection attempt.
     /// Steam clients (which return null ThrottleKey) are not throttled.
@@ -56,11 +60,6 @@ internal class NetServer : INetServer {
     /// Wait handle for inter-thread signaling when new data is ready to be processed.
     /// </summary>
     private readonly AutoResetEvent _processingWaitHandle;
-
-    /// <summary>
-    /// Byte array containing leftover data that was not processed as a packet yet.
-    /// </summary>
-    private byte[]? _leftoverData;
 
     /// <summary>
     /// Cancellation token source for all threads of the server.
@@ -96,6 +95,7 @@ internal class NetServer : INetServer {
         _packetManager = packetManager;
 
         _clientsById = new ConcurrentDictionary<ushort, NetServerClient>();
+        _clientsByTransport = new ConcurrentDictionary<IEncryptedTransportClient, NetServerClient>();
         _throttledClients = new ConcurrentDictionary<IPEndPoint, Stopwatch>();
 
         _receivedQueue = new ConcurrentQueue<ReceivedData>();
@@ -126,17 +126,23 @@ internal class NetServer : INetServer {
 
         IsStarted = true;
 
-        _transportServer = transportServer;
-        _transportServer.Start(port);
+        StartProcessingThread();
 
-        // Create a cancellation token source for the tasks that we are creating
+        // Subscribe before starting, so a client that connects right away is not missed
+        _transportServer = transportServer;
+        _transportServer.ClientConnectedEvent += OnClientConnected;
+        _transportServer.Start(port);
+    }
+
+    /// <summary>
+    /// Start the thread that processes received data, with a new cancellation token.
+    /// </summary>
+    private void StartProcessingThread() {
         _taskTokenSource = new CancellationTokenSource();
 
-        // Start a thread for handling the processing of received data
-        _processingThread = new Thread(() => StartProcessing(_taskTokenSource.Token)) { IsBackground = true };
+        var token = _taskTokenSource.Token;
+        _processingThread = new Thread(() => StartProcessing(token)) { IsBackground = true };
         _processingThread.Start();
-
-        _transportServer.ClientConnectedEvent += OnClientConnected;
     }
 
     /// <summary>
@@ -170,43 +176,85 @@ internal class NetServer : INetServer {
             while (_receivedQueue.TryDequeue(out var receivedData)) {
                 if (token.IsCancellationRequested) break;
 
-                var packets = PacketManager.HandleReceivedData(
-                    receivedData.Buffer,
-                    receivedData.NumReceived,
-                    ref _leftoverData
-                );
-
-                var transportClient = receivedData.TransportClient;
-
-                // Try to find existing client by transport client reference
-                var client = _clientsById.Values.FirstOrDefault(c => c.TransportClient == transportClient);
-
-                if (client == null) {
-                    // Extract throttle key for throttling
-                    var throttleKey = transportClient.EndPoint;
-
-                    if (throttleKey != null && _throttledClients.TryGetValue(throttleKey, out var clientStopwatch)) {
-                        if (clientStopwatch.ElapsedMilliseconds < ThrottleTime) {
-                            // Reset stopwatch and ignore packets so the client times out
-                            clientStopwatch.Restart();
-                            continue;
-                        }
-
-                        // Stopwatch exceeds max throttle time so we remove the client from the dict
-                        _throttledClients.TryRemove(throttleKey, out _);
-                    }
-
-                    Logger.Info(
-                        $"Received packet from unknown client: {transportClient.ToDisplayString()}, creating new client"
-                    );
-
-                    // We didn't find a client with the given identifier, so we assume it is a new client
-                    // that wants to connect
-                    client = CreateNewClient(transportClient);
+                // One bad entry must not kill the thread that processes every client
+                try {
+                    ProcessReceivedData(receivedData);
+                } catch (Exception e) {
+                    Logger.Error($"Error processing received data on server processing thread: {e}");
                 }
-
-                HandleClientPackets(client, packets);
             }
+        }
+    }
+
+    /// <summary>
+    /// Processes a single received data entry, routing it to its client (creating one if needed).
+    /// </summary>
+    /// <param name="receivedData">The received data to process.</param>
+    private void ProcessReceivedData(ReceivedData receivedData) {
+        var client = GetOrCreateClient(receivedData.TransportClient);
+        if (client == null) return;
+
+        var packets = PacketManager.HandleReceivedData(
+            receivedData.Buffer,
+            receivedData.NumReceived,
+            ref client.LeftoverData
+        );
+
+        HandleClientPackets(client, packets);
+    }
+
+    /// <summary>
+    /// Find the client of the given transport client, or create one for a new client that wants to connect.
+    /// </summary>
+    /// <param name="transportClient">The transport client that sent data.</param>
+    /// <returns>The client, or null if the transport client is still throttled.</returns>
+    private NetServerClient? GetOrCreateClient(IEncryptedTransportClient transportClient) {
+        if (_clientsByTransport.TryGetValue(transportClient, out var client)) {
+            return client;
+        }
+
+        if (IsThrottled(transportClient)) {
+            return null;
+        }
+
+        Logger.Info($"Received packet from unknown client: {transportClient.ToDisplayString()}, creating new client");
+
+        // We didn't find a client with the given identifier, so we assume it is a new client that wants to connect
+        return CreateNewClient(transportClient);
+    }
+
+    /// <summary>
+    /// Check whether the given transport client is throttled after a rejected connection. A throttled client that
+    /// keeps sending is throttled longer, so it times out; a client whose throttle ran out is no longer tracked.
+    /// Steam clients have no endpoint and are never throttled.
+    /// </summary>
+    /// <param name="transportClient">The transport client that sent data.</param>
+    /// <returns>True if its data should be ignored.</returns>
+    private bool IsThrottled(IEncryptedTransportClient transportClient) {
+        var throttleKey = transportClient.EndPoint;
+        if (throttleKey == null || !_throttledClients.TryGetValue(throttleKey, out var clientStopwatch)) {
+            return false;
+        }
+
+        if (clientStopwatch.ElapsedMilliseconds < ThrottleTime) {
+            // Reset stopwatch and ignore packets so the client times out
+            clientStopwatch.Restart();
+            return true;
+        }
+
+        // Stopwatch exceeds max throttle time so we remove the client from the dict
+        _throttledClients.TryRemove(throttleKey, out _);
+        return false;
+    }
+
+    /// <summary>
+    /// Throttle the given transport client, so that the data it sends is ignored for a while.
+    /// </summary>
+    /// <param name="transportClient">The transport client to throttle.</param>
+    private void Throttle(IEncryptedTransportClient transportClient) {
+        var throttleKey = transportClient.EndPoint;
+        if (throttleKey != null) {
+            _throttledClients[throttleKey] = Stopwatch.StartNew();
         }
     }
 
@@ -218,19 +266,29 @@ internal class NetServer : INetServer {
     private NetServerClient CreateNewClient(IEncryptedTransportClient transportClient) {
         var netServerClient = new NetServerClient(transportClient, _packetManager);
 
-        netServerClient.ChunkSender.Start();
-
-        netServerClient.ConnectionManager.ConnectionRequestEvent += OnConnectionRequest;
-        netServerClient.ConnectionManager.ConnectionTimeoutEvent += () => HandleClientTimeout(netServerClient);
-        netServerClient.ConnectionManager.StartAcceptingConnection();
-
-        netServerClient.UpdateManager.TimeoutEvent += () => HandleClientTimeout(netServerClient);
-        netServerClient.UpdateManager.StartUpdates();
+        StartClient(netServerClient);
 
         // Only add to _clientsById dictionary
-        _clientsById.TryAdd(netServerClient.Id, netServerClient);
+        if (_clientsById.TryAdd(netServerClient.Id, netServerClient)) {
+            _clientsByTransport[transportClient] = netServerClient;
+        }
 
         return netServerClient;
+    }
+
+    /// <summary>
+    /// Start the chunk sender, connection handling and updates of the given client, with its timeouts handled.
+    /// </summary>
+    /// <param name="client">The client to start.</param>
+    private void StartClient(NetServerClient client) {
+        client.ChunkSender.Start();
+
+        client.ConnectionManager.ConnectionRequestEvent += OnConnectionRequest;
+        client.ConnectionManager.ConnectionTimeoutEvent += () => HandleClientTimeout(client);
+        client.ConnectionManager.StartAcceptingConnection();
+
+        client.UpdateManager.TimeoutEvent += () => HandleClientTimeout(client);
+        client.UpdateManager.StartUpdates();
     }
 
     /// <summary>
@@ -239,18 +297,33 @@ internal class NetServer : INetServer {
     /// </summary>
     /// <param name="client">The client that timed out.</param>
     private void HandleClientTimeout(NetServerClient client) {
-        var id = client.Id;
+        // The connection timeout, the update timeout and a disconnect can race, only the first one handles it
+        if (!RemoveClient(client)) return;
 
         // Only execute the client timeout callback if the client is registered and thus has an ID
         if (client.IsRegistered) {
-            ClientTimeoutEvent?.Invoke(id);
+            ClientTimeoutEvent?.Invoke(client.Id);
         }
 
+        Logger.Info($"Client {client.Id} timed out");
+    }
+
+    /// <summary>
+    /// Tears down the given client: removes all references to it, disposes it and disconnects its transport client.
+    /// </summary>
+    /// <param name="client">The client to remove.</param>
+    /// <returns>True if this call removed the client; false if it was already removed.</returns>
+    private bool RemoveClient(NetServerClient client) {
+        if (!((ICollection<KeyValuePair<ushort, NetServerClient>>) _clientsById).Remove(
+                new KeyValuePair<ushort, NetServerClient>(client.Id, client)
+            )) {
+            return false;
+        }
+
+        _clientsByTransport.TryRemove(client.TransportClient, out _);
         client.Dispose();
         _transportServer?.DisconnectClient(client.TransportClient);
-        _clientsById.TryRemove(id, out _);
-
-        Logger.Info($"Client {id} timed out");
+        return true;
     }
 
     /// <summary>
@@ -259,44 +332,59 @@ internal class NetServer : INetServer {
     /// <param name="client">The registered client.</param>
     /// <param name="packets">The list of packets to handle.</param>
     private void HandleClientPackets(NetServerClient client, List<Packet.Packet> packets) {
-        var id = client.Id;
-
         foreach (var packet in packets) {
-            // Connection-phase packets are handled via ChunkReceiver, not here.
-            // That includes both ClientInfo and the deliberate reuse of connection packets for chunked addon payloads.
-            // All packets here should therefore be ServerUpdatePackets.
-            var serverUpdatePacket = new ServerUpdatePacket();
-            if (!serverUpdatePacket.ReadPacket(packet)) {
-                if (client.IsRegistered) {
-                    continue;
-                }
+            HandleClientPacket(client, packet);
+        }
+    }
 
+    /// <summary>
+    /// Read a single packet from the given client, track its sequence and acknowledgements, hand its chunk data to the
+    /// client's chunk sender and receiver, and hand the rest to the packet manager once the client is registered.
+    /// </summary>
+    /// <param name="client">The client that sent the packet.</param>
+    /// <param name="packet">The raw packet.</param>
+    private void HandleClientPacket(NetServerClient client, Packet.Packet packet) {
+        // Connection-phase packets are handled via ChunkReceiver, not here.
+        // That includes both ClientInfo and the deliberate reuse of connection packets for chunked addon payloads.
+        // All packets here should therefore be ServerUpdatePackets.
+        var serverUpdatePacket = new ServerUpdatePacket();
+        if (!serverUpdatePacket.ReadPacket(packet)) {
+            // A client that is still connecting and sends garbage is throttled
+            if (!client.IsRegistered) {
                 Logger.Debug($"Received malformed packet from client: {client.TransportClient.ToDisplayString()}");
-
-                var throttleKey = client.TransportClient.EndPoint;
-                if (throttleKey != null) {
-                    _throttledClients[throttleKey] = Stopwatch.StartNew();
-                }
-
-                continue;
+                Throttle(client.TransportClient);
             }
 
-            // Route all transports through UpdateManager for sequence/ACK tracking
-            // UpdateManager will skip UDP-specific logic for Steam transports
-            client.UpdateManager.OnReceivePacket<ServerUpdatePacket, ServerUpdatePacketId>(serverUpdatePacket);
+            return;
+        }
 
-            var packetData = serverUpdatePacket.GetPacketData();
-            if (packetData.Remove(ServerUpdatePacketId.Slice, out var sliceDataRaw)) {
-                client.ChunkReceiver.ProcessReceivedData((SliceData) sliceDataRaw);
-            }
+        // Route all transports through UpdateManager for sequence/ACK tracking
+        // UpdateManager will skip UDP-specific logic for Steam transports
+        client.UpdateManager.OnReceivePacket<ServerUpdatePacket, ServerUpdatePacketId>(serverUpdatePacket);
 
-            if (packetData.Remove(ServerUpdatePacketId.SliceAck, out var sliceAckData)) {
-                client.ChunkSender.ProcessReceivedData((SliceAckData) sliceAckData);
-            }
+        HandleChunkData(client, serverUpdatePacket.GetPacketData());
 
-            if (client.IsRegistered) {
-                _packetManager.HandleServerUpdatePacket(id, serverUpdatePacket);
-            }
+        if (client.IsRegistered) {
+            _packetManager.HandleServerUpdatePacket(client.Id, serverUpdatePacket);
+        }
+    }
+
+    /// <summary>
+    /// Take the slice and slice ack data out of the given packet data and hand them to the client's chunk receiver
+    /// and sender, so the packet manager only sees the rest.
+    /// </summary>
+    /// <param name="client">The client that sent the packet.</param>
+    /// <param name="packetData">The packet data of the received packet.</param>
+    private static void HandleChunkData(
+        NetServerClient client,
+        Dictionary<ServerUpdatePacketId, IPacketData> packetData
+    ) {
+        if (packetData.Remove(ServerUpdatePacketId.Slice, out var sliceData)) {
+            client.ChunkReceiver.ProcessReceivedData((SliceData) sliceData);
+        }
+
+        if (packetData.Remove(ServerUpdatePacketId.SliceAck, out var sliceAckData)) {
+            client.ChunkSender.ProcessReceivedData((SliceAckData) sliceAckData);
         }
     }
 
@@ -321,24 +409,31 @@ internal class NetServer : INetServer {
 
         if (serverInfo.ConnectionResult == ServerConnectionResult.Accepted) {
             Logger.Debug(
-                $"Connection request for client ID {clientId} was accepted, finishing connection sends, then registering client"
+                $"Connection request for client ID {clientId} was accepted, finishing connection sends, " +
+                "then registering client"
             );
 
-            client.ConnectionManager.FinishConnection(() => {
-                    Logger.Debug("Connection has finished sending data, registering client");
-
-                    client.IsRegistered = true;
-                    client.ChunkReceiver.MaxAllowedChunkSize = ConnectionManager.MaxChunkSize;
-                    client.ConnectionManager.AllowAddonChunks = true;
-                    client.ConnectionManager.StopAcceptingConnection();
-                }
-            );
+            client.ConnectionManager.FinishConnection(() => RegisterClient(client));
         } else {
             // Connection rejected - stop accepting new connection attempts immediately
             // FinishConnection and throttling will be handled in OnClientInfoReceived after
             // ServerInfo has been sent
             client.ConnectionManager.StopAcceptingConnection();
         }
+    }
+
+    /// <summary>
+    /// Register a client whose connection was accepted, once the connection data finished sending: it may then send
+    /// full size chunks and addon chunks, and its update packets are handled.
+    /// </summary>
+    /// <param name="client">The accepted client.</param>
+    private static void RegisterClient(NetServerClient client) {
+        Logger.Debug("Connection has finished sending data, registering client");
+
+        client.IsRegistered = true;
+        client.ChunkReceiver.MaxAllowedChunkSize = ConnectionManager.MaxChunkSize;
+        client.ConnectionManager.AllowAddonChunks = true;
+        client.ConnectionManager.StopAcceptingConnection();
     }
 
     /// <summary>
@@ -363,10 +458,7 @@ internal class NetServer : INetServer {
             // Wait for it to finish sending, then disconnect and throttle
             client.ConnectionManager.FinishConnection(() => {
                     OnClientDisconnect(clientId);
-                    var throttleKey = client.TransportClient.EndPoint;
-                    if (throttleKey != null) {
-                        _throttledClients[throttleKey] = Stopwatch.StartNew();
-                    }
+                    Throttle(client.TransportClient);
                 }
             );
         }
@@ -384,36 +476,12 @@ internal class NetServer : INetServer {
 
         IsStarted = false;
 
-        // Request cancellation for the processing thread
-        _taskTokenSource?.Cancel();
-
-        // Wait for processing thread to exit gracefully (with timeout)
-        if (_processingThread is { IsAlive: true }) {
-            if (!_processingThread.Join(1000)) {
-                // TODO: Stop currently falls back to best-effort teardown after the join timeout.
-                // TODO: Revisit shutdown sequencing so processing cannot observe partially torn-down state.
-                Logger.Warn("Processing thread did not exit within timeout");
-            }
-
-            _processingThread = null;
-        }
-
-        // Dispose and clear task token source
-        _taskTokenSource?.Dispose();
-        _taskTokenSource = null;
-
-        // Clear leftover data
-        _leftoverData = null;
+        StopProcessingThread();
 
         // Deregister the client info handler to prevent leaks when restarting the server
         _packetManager.DeregisterServerConnectionPacketHandler(ServerConnectionPacketId.ClientInfo);
 
-        // Clean up existing clients
-        foreach (var client in _clientsById.Values) {
-            client.Dispose();
-        }
-
-        _clientsById.Clear();
+        DisposeAllClients();
 
         // Stop transport AFTER disconnecting clients to ensure we can send disconnect packets
         if (_transportServer != null) {
@@ -424,15 +492,42 @@ internal class NetServer : INetServer {
         // Reset client IDs so the next session starts from 0
         NetServerClient.ResetIds();
 
-        // Clean up throttled clients
+        // Clean up throttled clients and data that was not processed yet
         _throttledClients.Clear();
-
-        // Clean up received queue
         while (_receivedQueue.TryDequeue(out _)) {
         }
 
         // Invoke the shutdown event to notify all registered parties of the shutdown
         ShutdownEvent?.Invoke();
+    }
+
+    /// <summary>
+    /// Cancel the processing thread and wait for it to exit, for at most a second.
+    /// </summary>
+    private void StopProcessingThread() {
+        _taskTokenSource?.Cancel();
+
+        if (_processingThread is { IsAlive: true } && !_processingThread.Join(1000)) {
+            // TODO: Stop currently falls back to best-effort teardown after the join timeout.
+            // TODO: Revisit shutdown sequencing so processing cannot observe partially torn-down state.
+            Logger.Warn("Processing thread did not exit within timeout");
+        }
+
+        _processingThread = null;
+        _taskTokenSource?.Dispose();
+        _taskTokenSource = null;
+    }
+
+    /// <summary>
+    /// Dispose every client and forget them.
+    /// </summary>
+    private void DisposeAllClients() {
+        foreach (var client in _clientsById.Values) {
+            client.Dispose();
+        }
+
+        _clientsById.Clear();
+        _clientsByTransport.Clear();
     }
 
     /// <summary>
@@ -445,11 +540,9 @@ internal class NetServer : INetServer {
             return;
         }
 
-        client.Dispose();
-        _transportServer?.DisconnectClient(client.TransportClient);
-        _clientsById.TryRemove(id, out _);
-
-        Logger.Info($"Client {id} disconnected");
+        if (RemoveClient(client)) {
+            Logger.Info($"Client {id} disconnected");
+        }
     }
 
     /// <summary>
@@ -480,19 +573,11 @@ internal class NetServer : INetServer {
     public IServerAddonNetworkSender<TPacketId> GetNetworkSender<TPacketId>(
         ServerAddon addon
     ) where TPacketId : Enum {
-        if (addon == null) {
-            throw new ArgumentNullException(nameof(addon));
-        }
-
-        // Check whether this addon has actually requested network access through their property
-        // We check this otherwise an ID has not been assigned and it can't send network data
-        if (!addon.NeedsNetwork) {
-            throw new InvalidOperationException("Addon has not requested network access through property");
-        }
+        ValidateAddon(addon);
 
         // Check whether there already is a network sender for the given addon
         if (addon.NetworkSender != null) {
-            if (!(addon.NetworkSender is IServerAddonNetworkSender<TPacketId> addonNetworkSender)) {
+            if (addon.NetworkSender is not IServerAddonNetworkSender<TPacketId> addonNetworkSender) {
                 throw new InvalidOperationException(
                     "Cannot request network senders with differing generic parameters"
                 );
@@ -513,46 +598,68 @@ internal class NetServer : INetServer {
         ServerAddon addon,
         Func<TPacketId, IPacketData> packetInstantiator
     ) where TPacketId : Enum {
-        if (addon == null) {
-            throw new ArgumentException("Parameter 'addon' cannot be null");
-        }
+        ValidateAddon(addon);
 
         if (packetInstantiator == null) {
             throw new ArgumentNullException(nameof(packetInstantiator));
-        }
-
-        // Check whether this addon has actually requested network access through their property
-        // We check this otherwise an ID has not been assigned and it can't send network data
-        if (!addon.NeedsNetwork) {
-            throw new InvalidOperationException("Addon has not requested network access through property");
         }
 
         if (!addon.Id.HasValue) {
             throw new InvalidOperationException("Addon has no ID assigned");
         }
 
-        ServerAddonNetworkReceiver<TPacketId>? networkReceiver = null;
-
-        // Check whether an existing network receiver exists
-        if (addon.NetworkReceiver == null) {
-            networkReceiver = new ServerAddonNetworkReceiver<TPacketId>(addon, _packetManager);
-            addon.NetworkReceiver = networkReceiver;
-        } else if (addon.NetworkReceiver is not IServerAddonNetworkReceiver<TPacketId>) {
-            throw new InvalidOperationException(
-                "Cannot request network receivers with differing generic parameters"
-            );
-        }
+        var networkReceiver = GetOrCreateNetworkReceiver<TPacketId>(addon);
 
         // After we know that this call did not use a different generic, we can update packet info
         var addonPacketInfo = new AddonPacketInfo(
             // Transform the packet instantiator function from a TPacketId as parameter to byte
-            networkReceiver?.TransformPacketInstantiator(packetInstantiator)!,
+            networkReceiver.TransformPacketInstantiator(packetInstantiator),
             (byte) Enum.GetValues(typeof(TPacketId)).Length
         );
         ServerUpdatePacket.AddonPacketInfoDict[addon.Id.Value] = addonPacketInfo;
         ServerConnectionPacket.AddonPacketInfoDict[addon.Id.Value] = addonPacketInfo;
 
-        return (addon.NetworkReceiver as IServerAddonNetworkReceiver<TPacketId>)!;
+        return networkReceiver;
+    }
+
+    /// <summary>
+    /// Get the network receiver of the given addon, creating one if it has none yet.
+    /// </summary>
+    /// <param name="addon">The addon to get the network receiver for.</param>
+    /// <typeparam name="TPacketId">The packet ID type of the network receiver.</typeparam>
+    /// <returns>The network receiver of the addon.</returns>
+    /// <exception cref="InvalidOperationException">Thrown if the addon already has a network receiver with a
+    /// different packet ID type.</exception>
+    private ServerAddonNetworkReceiver<TPacketId> GetOrCreateNetworkReceiver<TPacketId>(ServerAddon addon)
+        where TPacketId : Enum {
+        if (addon.NetworkReceiver == null) {
+            var networkReceiver = new ServerAddonNetworkReceiver<TPacketId>(addon, _packetManager);
+            addon.NetworkReceiver = networkReceiver;
+            return networkReceiver;
+        }
+
+        if (addon.NetworkReceiver is not ServerAddonNetworkReceiver<TPacketId> existingReceiver) {
+            throw new InvalidOperationException("Cannot request network receivers with differing generic parameters");
+        }
+
+        return existingReceiver;
+    }
+
+    /// <summary>
+    /// Validates that an addon is non-null and has requested network access. Without network access the addon has
+    /// no ID, so it cannot send or receive network data.
+    /// </summary>
+    /// <param name="addon">The addon to validate.</param>
+    /// <exception cref="ArgumentNullException">Thrown if the addon is null.</exception>
+    /// <exception cref="InvalidOperationException">Thrown if the addon has not requested network access.</exception>
+    private static void ValidateAddon(ServerAddon addon) {
+        if (addon == null) {
+            throw new ArgumentNullException(nameof(addon));
+        }
+
+        if (!addon.NeedsNetwork) {
+            throw new InvalidOperationException("Addon has not requested network access through property");
+        }
     }
 }
 
