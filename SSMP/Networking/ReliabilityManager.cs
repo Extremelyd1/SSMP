@@ -2,6 +2,7 @@ using System;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using SSMP.Networking.Packet.Update;
+using SSMP.Networking.Update;
 
 namespace SSMP.Networking;
 
@@ -34,21 +35,25 @@ internal class ReliabilityManager<TOutgoing, TPacketId>(
 
     /// <summary>
     /// Checks all sent packets for those exceeding maximum expected RTT.
-    /// Marks them as lost and resends reliable data if needed.
+    /// Removes them from tracking as lost and resends reliable data if needed. A late ACK for a removed packet is a
+    /// harmless no-op.
     /// </summary>
     private void CheckForLostPackets() {
         var maxExpectedRtt = rttTracker.MaximumExpectedRtt;
-        long currentTimestamp = Stopwatch.GetTimestamp();
+        var currentTimestamp = Stopwatch.GetTimestamp();
 
         foreach (var (key, tracked) in _sentPackets) {
-            long elapsedTicks = currentTimestamp - tracked.Timestamp;
-            long elapsedMs = elapsedTicks * 1000 / Stopwatch.Frequency;
+            var elapsedTicks = currentTimestamp - tracked.Timestamp;
+            var elapsedMs = elapsedTicks * 1000 / Stopwatch.Frequency;
 
-            if (tracked.Lost || elapsedMs <= maxExpectedRtt) {
+            if (elapsedMs <= maxExpectedRtt) {
                 continue;
             }
 
-            tracked.Lost = true;
+            // If a concurrent ACK already removed the entry, the packet arrived and nothing needs resending
+            if (!_sentPackets.TryRemove(key, out _)) {
+                continue;
+            }
 
             // Still tracked for RTT: if the ACK arrives late after all, it is the sample that raises the RTT and
             // with it the loss timeout. Without it, a ping above the minimum timeout freezes the RTT estimate
@@ -59,11 +64,10 @@ internal class ReliabilityManager<TOutgoing, TPacketId>(
     }
 
     /// <summary>
-    /// Tracks a sent packet with its stopwatch and lost status.
+    /// Tracks a sent packet with its send timestamp.
     /// </summary>
     private class TrackedPacket {
         public TOutgoing Packet { get; init; } = null!;
         public long Timestamp { get; } = Stopwatch.GetTimestamp();
-        public bool Lost { get; set; }
     }
 }
