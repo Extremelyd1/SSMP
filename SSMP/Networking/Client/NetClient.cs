@@ -129,6 +129,13 @@ internal class NetClient : INetClient {
     private long _receivingAttemptId;
 
     /// <summary>
+    /// The ID of the attempt whose shared resources are set up, so its received data can be processed. Data that the
+    /// transport delivers before that would reach the update manager and chunk state of the previous connection.
+    /// Guarded by <see cref="_receiveLock"/>.
+    /// </summary>
+    private long _readyAttemptId;
+
+    /// <summary>
     /// The timeout callback subscribed to the update manager, which knows the attempt it belongs to. Guarded by
     /// <see cref="_resourceLock"/>.
     /// </summary>
@@ -344,6 +351,10 @@ internal class NetClient : INetClient {
                 _timeoutHandler = () => OnTimedOut(attemptId);
                 UpdateManager.TimeoutEvent += _timeoutHandler;
 
+                lock (_receiveLock) {
+                    _readyAttemptId = attemptId;
+                }
+
                 _connectionManager.StartConnection(username, authKey, addonData);
                 return;
             }
@@ -401,12 +412,10 @@ internal class NetClient : INetClient {
     /// </summary>
     /// <param name="shouldFireEvent">Whether to fire DisconnectEvent. Set to false when cleaning up an old connection
     /// before immediately starting a new one.</param>
-    /// <returns>True if this call disconnected; false if the client was not connected or connecting.</returns>
-    private bool InternalDisconnect(bool shouldFireEvent = true) {
-        if (!TryEndConnection(null, false, out var transport, out var receiveHandler)) return false;
+    private void InternalDisconnect(bool shouldFireEvent = true) {
+        if (!TryEndConnection(null, false, out var transport, out var receiveHandler)) return;
 
         FinishDisconnect(transport, receiveHandler, shouldFireEvent);
-        return true;
     }
 
     /// <summary>
@@ -555,6 +564,11 @@ internal class NetClient : INetClient {
                 return;
             }
 
+            if (_readyAttemptId != attemptId) {
+                Logger.Debug("Received data before the connection was set up, ignoring");
+                return;
+            }
+
             _receivingAttemptId = attemptId;
             var packets = PacketManager.HandleReceivedData(buffer, length, ref leftoverData);
 
@@ -678,15 +692,9 @@ internal class NetClient : INetClient {
     /// </summary>
     /// <param name="attemptId">The ID of the connection attempt that timed out.</param>
     private void OnTimedOut(long attemptId) {
-        bool isConnected;
-        lock (_connectionLock) {
-            isConnected = IsCurrentAttempt(attemptId, ClientConnectionStatus.Connected);
-        }
-
-        if (!isConnected) {
-            HandleConnectFailed(attemptId, new ConnectionFailedResult { Reason = ConnectionFailedReason.TimedOut });
-            return;
-        }
+        // Failing checks the state atomically, so an acceptance that wins the race still gets the connected timeout
+        var result = new ConnectionFailedResult { Reason = ConnectionFailedReason.TimedOut };
+        if (HandleConnectFailed(attemptId, result)) return;
 
         RaiseOnMainThreadIfCurrent(
             attemptId, ClientConnectionStatus.Connected, () => TimeoutEvent?.Invoke(), nameof(TimeoutEvent)
