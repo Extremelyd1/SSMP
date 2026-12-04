@@ -1,39 +1,39 @@
 using System;
-using System.Collections.Generic;
 using System.Diagnostics;
 using System.Threading;
 using SSMP.Logging;
-using SSMP.Networking.Packet;
-using SSMP.Networking.Packet.Data;
 using SSMP.Networking.Packet.Update;
-using SSMP.Networking.Transport.Common;
 
-namespace SSMP.Networking;
+namespace SSMP.Networking.Update;
 
 /// <summary>
 /// Class that manages sending the update packet. Has a simple congestion avoidance system to
 /// avoid flooding the channel.
 /// </summary>
-internal abstract class UpdateManager<TOutgoing, TPacketId>
+/// <remarks>
+/// This file holds the lifecycle, the send loop and receiving. The transport and writing to it are in
+/// UpdateManager.Transport.cs, the methods that fill the outgoing update packet are in UpdateManager.PacketData.cs,
+/// and acknowledging received packets is done by <see cref="SequenceTracker"/>.
+/// </remarks>
+internal abstract partial class UpdateManager<TOutgoing, TPacketId>
     where TOutgoing : UpdatePacket<TPacketId>, new()
     where TPacketId : Enum {
+    #region Constants
+
     /// <summary>
     /// The time in milliseconds to disconnect after not receiving any updates.
     /// </summary>
     private const int ConnectionTimeout = 5000;
 
     /// <summary>
-    /// The MTU (maximum transfer unit) to use to send packets with. If the length of a packet exceeds this, we break
-    /// it up into smaller packets before sending. This ensures that we control the breaking of packets in most
-    /// cases and do not rely on smaller network devices for the breaking up as this could impact performance.
-    /// This size is lower than the limit for DTLS packets, since there is a slight DTLS overhead for packets.
+    /// The maximum time in milliseconds that <see cref="StopUpdates"/> waits for the send thread to flush the final
+    /// packet and exit.
     /// </summary>
-    private const int PacketMtu = 1200;
+    private const int StopJoinTimeoutMillis = 1000;
 
-    /// <summary>
-    /// Threshold for sequence number wrap-around detection.
-    /// </summary>
-    private const ushort SequenceWrapThreshold = 32768;
+    #endregion
+
+    #region Fields
 
     /// <summary>
     /// The RTT tracker for measuring round-trip times.
@@ -54,13 +54,6 @@ internal abstract class UpdateManager<TOutgoing, TPacketId>
     private CongestionManager<TOutgoing, TPacketId>? _congestionManager;
 
     /// <summary>
-    /// List containing sequence numbers that have been received within the ACK window.
-    /// Uses linear lookups which is faster than HashSet for small collections (N=64).
-    /// Lazily initialized only when transport requires sequencing.
-    /// </summary>
-    private List<ushort>? _receivedSequences;
-
-    /// <summary>
     /// Thread for running the precise send loop.
     /// Replaces System.Timers.Timer for better consistency and reduced jitter.
     /// </summary>
@@ -78,30 +71,24 @@ internal abstract class UpdateManager<TOutgoing, TPacketId>
     private DateTime _lastReceiveTime;
 
     /// <summary>
-    /// Cached capability: whether the transport requires application-level sequencing.
-    /// </summary>
-    private bool _requiresSequencing = true;
-
-    /// <summary>
     /// The last sent sequence number.
     /// </summary>
     private ushort _localSequence;
 
     /// <summary>
-    /// The last received sequence number.
+    /// Tracks the received sequence numbers for acknowledging them. Only used when the transport requires sequencing,
+    /// and only accessed while holding <see cref="Lock"/>.
     /// </summary>
-    private ushort _remoteSequence;
+    private readonly SequenceTracker _sequenceTracker = new();
 
     /// <summary>
-    /// Whether this update manager is actually updating and sending packets.
+    /// Whether this update manager is actually updating and sending packets (1) or not (0).
     /// </summary>
-    private bool _isUpdating;
+    private int _isUpdating;
 
-    /// <summary>
-    /// The transport sender instance to use to send packets.
-    /// Can be either IEncryptedTransport (client-side) or IEncryptedTransportClient (server-side).
-    /// </summary>
-    private volatile object? _transportSender;
+    #endregion
+
+    #region Properties and events
 
     /// <summary>
     /// The current update packet being assembled. Protected for subclass access.
@@ -112,64 +99,6 @@ internal abstract class UpdateManager<TOutgoing, TPacketId>
     /// Lock object for synchronizing packet assembly. Protected for subclass access.
     /// </summary>
     protected object Lock { get; } = new();
-
-    /// <summary>
-    /// Lock object for serializing all transport writes to prevent concurrent/parallel socket writes.
-    /// </summary>
-    private readonly object _transportSendLock = new();
-
-    /// <summary>
-    /// Whether the transport requires application-level reliability. Protected for subclass access.
-    /// </summary>
-    protected bool RequiresReliability { get; private set; } = true;
-
-    /// <summary>
-    /// Gets or sets the transport for client-side communication.
-    /// Captures transport capabilities when set.
-    /// </summary>
-    public IEncryptedTransport? Transport {
-        set {
-            _transportSender = value;
-            if (value == null) return;
-
-            _requiresSequencing = value.RequiresSequencing;
-            RequiresReliability = value.RequiresReliability;
-            InitializeManagersIfNeeded();
-        }
-    }
-
-    /// <summary>
-    /// Sets the transport client for server-side communication.
-    /// Captures transport capabilities when set.
-    /// </summary>
-    public IEncryptedTransportClient? TransportClient {
-        set {
-            _transportSender = value;
-            if (value == null) return;
-
-            _requiresSequencing = value.RequiresSequencing;
-            RequiresReliability = value.RequiresReliability;
-            InitializeManagersIfNeeded();
-        }
-    }
-
-    /// <summary>
-    /// Lazily initializes managers only when the transport requires them.
-    /// RttTracker is always initialized for ping display, even for Steam.
-    /// </summary>
-    private void InitializeManagersIfNeeded() {
-        // Always initialize RTT tracker for ping display (all transports)
-        _rttTracker ??= new RttTracker();
-
-        if (_requiresSequencing) {
-            _receivedSequences ??= [];
-            _congestionManager ??= new CongestionManager<TOutgoing, TPacketId>(this, _rttTracker);
-        }
-
-        if (RequiresReliability) {
-            _reliabilityManager ??= new ReliabilityManager<TOutgoing, TPacketId>(this, _rttTracker);
-        }
-    }
 
     /// <summary>
     /// The current send rate in milliseconds between sending packets.
@@ -192,17 +121,32 @@ internal abstract class UpdateManager<TOutgoing, TPacketId>
     /// </summary>
     public Action<Packet.Packet>? EnqueueChunkPacketAction { get; set; }
 
-    /// <summary>
-    /// Enqueues a packet to be sent reliably as a chunk to the destination.
-    /// </summary>
-    /// <param name="packet">The packet to send.</param>
-    public void SendChunkPacket(Packet.Packet packet) => EnqueueChunkPacketAction?.Invoke(packet);
+    #endregion
+
+    #region Lifecycle
 
     /// <summary>
     /// Construct the update manager with a UDP socket.
     /// </summary>
     protected UpdateManager() {
         CurrentUpdatePacket = new TOutgoing();
+    }
+
+    /// <summary>
+    /// Lazily initializes managers only when the transport requires them.
+    /// RttTracker is always initialized for ping display, even for Steam.
+    /// </summary>
+    private void InitializeManagersIfNeeded() {
+        // Always initialize RTT tracker for ping display (all transports)
+        _rttTracker ??= new RttTracker();
+
+        if (_requiresSequencing) {
+            _congestionManager ??= new CongestionManager<TOutgoing, TPacketId>(this, _rttTracker);
+        }
+
+        if (RequiresReliability) {
+            _reliabilityManager ??= new ReliabilityManager<TOutgoing, TPacketId>(this, _rttTracker);
+        }
     }
 
     /// <summary>
@@ -218,213 +162,33 @@ internal abstract class UpdateManager<TOutgoing, TPacketId>
             Priority = ThreadPriority.Normal
         };
         _sendThread.Start();
-        _isUpdating = true;
+        Volatile.Write(ref _isUpdating, 1);
     }
 
     /// <summary>
     /// Stop sending the periodic UDP update packets after sending the current one.
     /// </summary>
     public void StopUpdates() {
-        if (!_isUpdating) {
+        // Atomically claim the teardown so concurrent callers cannot both run it
+        if (Interlocked.Exchange(ref _isUpdating, 0) == 0) {
             return;
         }
 
-        _isUpdating = false;
-
         Logger.Debug("Stopping UDP updates, sending last packet");
-        // TODO: Split "flush final packet" from teardown so disconnect/shutdown does not depend on a synchronous
-        // TODO: transport write on the caller thread.
-        CreateAndSendPacket();
         _cancellationTokenSource?.Cancel();
 
-        lock (Lock) {
-            Monitor.PulseAll(Lock);
+        if (Thread.CurrentThread == _sendThread) {
+            // Already on the send thread (e.g. from the timeout event), so flush here, before the caller tears down
+            // the transport
+            FlushFinalPacket();
+        } else if (_sendThread != null && !_sendThread.Join(StopJoinTimeoutMillis)) {
+            // The send thread flushes the final packet as it exits, so the caller never writes to the transport itself
+            Logger.Warn("Send thread did not flush the final packet in time, continuing without it");
         }
-
-        // Wait for thread to finish before disposing shared resources
-        if (Thread.CurrentThread != _sendThread)
-            _sendThread?.Join();
 
         _sendThread = null;
         _cancellationTokenSource?.Dispose();
         _cancellationTokenSource = null;
-    }
-
-    /// <summary>
-    /// Callback method for when a packet is received.
-    /// </summary>
-    /// <param name="packet">The received packet.</param>
-    /// <typeparam name="TIncoming">The type of the incoming packet.</typeparam>
-    /// <typeparam name="TOtherPacketId">The packet ID type of the incoming packet.</typeparam>
-    public void OnReceivePacket<TIncoming, TOtherPacketId>(TIncoming packet)
-        where TIncoming : UpdatePacket<TOtherPacketId>
-        where TOtherPacketId : Enum {
-        // Reset the connection timeout timer
-        _lastReceiveTime = DateTime.UtcNow;
-
-        // For Steam (no sequencing): Estimate RTT by completing the round-trip for last sent sequence.
-        // Note: _localSequence is post-incremented after OnSendPacket, so the last sequence
-        // that was tracked via OnSendPacket is (_localSequence - 1).
-        if (!_requiresSequencing) {
-            _rttTracker?.OnAckReceived((ushort) (_localSequence - 1));
-            return;
-        }
-
-        // Transports requiring sequencing: Handle congestion, sequence tracking, and deduplication
-        // Notify RTT tracker and reliability manager of received ACKs
-        NotifyAckReceived(packet.Ack);
-
-        // Process ACK field efficiently with cached reference
-        var ackField = packet.AckField;
-        for (ushort i = 0; i < ConnectionManager.AckSize; i++) {
-            if (ackField[i]) {
-                var sequenceToCheck = (ushort) (packet.Ack - i - 1);
-                NotifyAckReceived(sequenceToCheck);
-            }
-        }
-
-        _congestionManager?.OnReceivePacket();
-        var sequence = packet.Sequence;
-
-        // Add sequence to received set and manage window size
-        AddReceivedSequence(sequence);
-
-        // Check for duplicate resend data using O(1) HashSet lookup
-        packet.DropDuplicateResendData(_receivedSequences!);
-
-        if (IsSequenceGreaterThan(sequence, _remoteSequence)) {
-            _remoteSequence = sequence;
-        }
-    }
-
-    /// <summary>
-    /// Creates an update packet with current data and sends it through the transport.
-    /// For UDP/HolePunch: handles sequence numbers, ACK fields, and congestion management.
-    /// For Steam: bypasses reliability features and sends packet directly.
-    /// Automatically fragments packets that exceed MTU size.
-    /// </summary>
-    private void CreateAndSendPacket() {
-        var rawPacket = new Packet.Packet();
-        TOutgoing packetToSend;
-
-        lock (Lock) {
-            // Transports requiring sequencing: Configure sequence and ACK data
-            if (_requiresSequencing) {
-                CurrentUpdatePacket.Sequence = _localSequence;
-                CurrentUpdatePacket.Ack = _remoteSequence;
-                // TODO: PopulateAckField is called while Lock is already held and still re-locks internally.
-                // TODO: Flatten this re-entrant lock boundary in a dedicated concurrency cleanup pass.
-                PopulateAckField();
-            }
-
-            try {
-                CurrentUpdatePacket.CreatePacket(rawPacket);
-            } catch (Exception e) {
-                Logger.Error($"Failed to create packet: {e}");
-                return;
-            }
-
-            // Reset the packet by creating a new instance,
-            // but keep the original instance for reliability data re-sending
-            packetToSend = CurrentUpdatePacket;
-            CurrentUpdatePacket = new TOutgoing();
-
-            // Pulse to wake up any threads waiting to set new slice data
-            Monitor.PulseAll(Lock);
-        }
-
-        // Track send time for RTT measurement (all transports)
-        _rttTracker?.OnSendPacket(_localSequence);
-
-        // Transports requiring sequencing: reliability and sequence increment
-        if (_requiresSequencing) {
-            if (RequiresReliability) {
-                _reliabilityManager!.OnSendPacket(_localSequence, packetToSend);
-            }
-        }
-
-        // For Steam: increment sequence for RTT tracking purposes only
-        lock (Lock) {
-            _localSequence++;
-        }
-
-        SendWithFragmentation(rawPacket, packetToSend.ContainsReliableData);
-    }
-
-    /// <summary>
-    /// Populates the ACK field with acknowledgment bits for recently received packets.
-    /// Each bit indicates whether a packet with that sequence number was received.
-    /// Only used for UDP/HolePunch transports.
-    /// Uses linear search (Contains) which is efficient for small size (N=64).
-    /// </summary>
-    private void PopulateAckField() {
-        var ackField = CurrentUpdatePacket.AckField;
-
-        lock (Lock) {
-            for (ushort i = 0; i < ConnectionManager.AckSize; i++) {
-                var pastSequence = (ushort) (_remoteSequence - i - 1);
-                ackField[i] = _receivedSequences!.Contains(pastSequence);
-            }
-        }
-    }
-
-    /// <summary>
-    /// Adds a received sequence number to the tracking set and maintains window size.
-    /// Removes sequences outside the ACK window to prevent unbounded growth.
-    /// </summary>
-    /// <param name="sequence">The sequence number to add.</param>
-    private void AddReceivedSequence(ushort sequence) {
-        lock (Lock) {
-            _receivedSequences!.Add(sequence);
-
-            // Prune sequences outside the ACK window to prevent unbounded growth
-            // Keep sequences within (remoteSequence - AckSize) to remoteSequence
-            if (_receivedSequences.Count > ConnectionManager.AckSize) {
-                var threshold = (ushort) (_remoteSequence - ConnectionManager.AckSize);
-                _receivedSequences.RemoveAll(seq =>
-                    !IsSequenceGreaterThan(seq, threshold) && seq != _remoteSequence
-                );
-            }
-        }
-    }
-
-    /// <summary>
-    /// Sends a packet, fragmenting it into smaller chunks if it exceeds the MTU size.
-    /// Fragments are sent sequentially to ensure they can be reassembled by the receiver.
-    /// Uses CopyTo to avoid an extra full-buffer ToArray() allocation when fragmenting.
-    /// </summary>
-    /// <param name="packet">The packet to send, which may be fragmented if too large.</param>
-    /// <param name="isReliable">Whether the packet data needs to be delivered reliably.</param>
-    private void SendWithFragmentation(Packet.Packet packet, bool isReliable) {
-        if (packet.Length <= PacketMtu) {
-            SendPacket(packet, isReliable);
-            return;
-        }
-
-        // Copy directly into fragment buffers, avoiding an intermediate ToArray() of the full packet
-        var remaining = packet.Length;
-        var offset = 0;
-
-        while (remaining > 0) {
-            var chunkSize = System.Math.Min(remaining, PacketMtu);
-            var fragment = new byte[chunkSize];
-
-            packet.CopyTo(fragment, 0, offset, chunkSize);
-
-            SendPacket(new Packet.Packet(fragment), isReliable);
-
-            offset += chunkSize;
-            remaining -= chunkSize;
-        }
-    }
-
-    /// <summary>
-    /// Notifies RTT tracker and reliability manager that an ACK was received for the given sequence.
-    /// </summary>
-    /// <param name="sequence">The acknowledged sequence number.</param>
-    private void NotifyAckReceived(ushort sequence) {
-        _rttTracker?.OnAckReceived(sequence);
-        _reliabilityManager?.OnAckReceived(sequence);
     }
 
     /// <summary>
@@ -434,22 +198,37 @@ internal abstract class UpdateManager<TOutgoing, TPacketId>
         StopUpdates();
 
         lock (Lock) {
-            _receivedSequences?.Clear();
+            _sequenceTracker.Reset();
             _localSequence = 0;
-            _remoteSequence = 0;
             CurrentUpdatePacket = new TOutgoing();
+            ClearPendingData();
 
-            _rttTracker?.Reset();
-
-            if (RequiresReliability && _rttTracker != null) {
-                _reliabilityManager = new ReliabilityManager<TOutgoing, TPacketId>(this, _rttTracker);
-            }
-
-            if (_requiresSequencing && _rttTracker != null) {
-                _congestionManager = new CongestionManager<TOutgoing, TPacketId>(this, _rttTracker);
-            }
+            RecreateManagers();
         }
     }
+
+    /// <summary>
+    /// Reset the RTT tracker and replace the reliability and congestion managers with fresh ones, restoring the high
+    /// send rate. Must be called while holding <see cref="Lock"/>.
+    /// </summary>
+    private void RecreateManagers() {
+        if (_rttTracker == null) return;
+
+        _rttTracker.Reset();
+
+        if (RequiresReliability) {
+            _reliabilityManager = new ReliabilityManager<TOutgoing, TPacketId>(this, _rttTracker);
+        }
+
+        if (_requiresSequencing) {
+            _congestionManager = new CongestionManager<TOutgoing, TPacketId>(this, _rttTracker);
+            CurrentSendRate = CongestionManager<TOutgoing, TPacketId>.HighSendRate;
+        }
+    }
+
+    #endregion
+
+    #region Sending
 
     /// <summary>
     /// Precision loop running on a dedicated thread to send updates at regular intervals.
@@ -466,35 +245,19 @@ internal abstract class UpdateManager<TOutgoing, TPacketId>
 
         var token = cts.Token;
 
-        // Safety constant: how many ms can we fall behind before giving up?
-        const long maxLagMS = 500;
-
         while (!token.IsCancellationRequested) {
             try {
-                var currentTime = stopwatch.ElapsedMilliseconds;
-
-                // Drift correction: if we fell too far behind (e.g. system freeze), reset to now
-                if (currentTime > nextSendTime + maxLagMS) {
-                    nextSendTime = currentTime;
+                if (!WaitForNextSend(stopwatch, ref nextSendTime, waitHandle, token)) {
+                    break;
                 }
 
-                var waitTime = nextSendTime - currentTime;
-                if (waitTime > 0) {
-                    try {
-                        waitHandle.Wait((int) waitTime, token);
-                    } catch (OperationCanceledException) {
-                        break;
-                    }
-                }
-
-                // Check for connection timeout
-                // We use DateTime.UtcNow which is consistent with _lastReceiveTime
-                if ((DateTime.UtcNow - _lastReceiveTime).TotalMilliseconds > ConnectionTimeout) {
+                if (HasTimedOut()) {
                     TimeoutEvent?.Invoke();
                     // We don't break immediately, we might want to let the user decide via the event (e.g. disconnect)
                     // usually the event handler will call Disconnect() which stops updates.
                     // However, we must stop checking to avoid spamming the event in this loop.
-                    break;
+                    // A StopUpdates from the event already flushed the final packet on this thread.
+                    return;
                 }
 
                 // Send Packet
@@ -509,19 +272,166 @@ internal abstract class UpdateManager<TOutgoing, TPacketId>
                 nextSendTime += CurrentSendRate;
             }
         }
+
+        // The loop only ends here when StopUpdates cancelled it from another thread
+        FlushFinalPacket();
     }
 
     /// <summary>
-    /// Check whether the first given sequence number is greater than the second given sequence number.
-    /// Accounts for sequence number wrap-around, by inverse comparison if differences are larger than half
-    /// of the sequence number space.
+    /// Wait until the next packet is due. If the loop fell far behind, e.g. after a system freeze, the schedule is
+    /// moved to now instead of sending a burst of packets to catch up.
     /// </summary>
-    /// <param name="sequence1">The first sequence number to compare.</param>
-    /// <param name="sequence2">The second sequence number to compare.</param>
-    /// <returns>True if the first sequence number is greater than the second sequence number.</returns>
-    private static bool IsSequenceGreaterThan(ushort sequence1, ushort sequence2) {
-        return (sequence1 > sequence2 && sequence1 - sequence2 <= SequenceWrapThreshold) ||
-               (sequence1 < sequence2 && sequence2 - sequence1 > SequenceWrapThreshold);
+    /// <param name="stopwatch">The stopwatch that times the send loop.</param>
+    /// <param name="nextSendTime">The time in milliseconds at which the next packet is due.</param>
+    /// <param name="waitHandle">The handle to wait on.</param>
+    /// <param name="token">The token that cancels the wait.</param>
+    /// <returns>True if the next packet is due; false if the wait was cancelled.</returns>
+    private static bool WaitForNextSend(
+        Stopwatch stopwatch,
+        ref long nextSendTime,
+        ManualResetEventSlim waitHandle,
+        CancellationToken token
+    ) {
+        // How far the loop may fall behind before it stops catching up
+        const long maxLagMillis = 500;
+
+        var currentTime = stopwatch.ElapsedMilliseconds;
+        if (currentTime > nextSendTime + maxLagMillis) {
+            nextSendTime = currentTime;
+        }
+
+        var waitTime = nextSendTime - currentTime;
+        if (waitTime <= 0) return true;
+
+        try {
+            waitHandle.Wait((int) waitTime, token);
+            return true;
+        } catch (OperationCanceledException) {
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Whether nothing was received for longer than <see cref="ConnectionTimeout"/>.
+    /// </summary>
+    private bool HasTimedOut() {
+        // We use DateTime.UtcNow which is consistent with _lastReceiveTime
+        return (DateTime.UtcNow - _lastReceiveTime).TotalMilliseconds > ConnectionTimeout;
+    }
+
+    /// <summary>
+    /// Send the current packet one last time while stopping, so data queued just before stopping (such as a
+    /// disconnect) still goes out. Errors are logged, since the connection is going away.
+    /// </summary>
+    private void FlushFinalPacket() {
+        try {
+            CreateAndSendPacket();
+        } catch (Exception e) {
+            Logger.Error($"Could not send the final packet: {e}");
+        }
+    }
+
+    /// <summary>
+    /// Creates an update packet with current data and sends it through the transport.
+    /// For UDP/HolePunch: handles sequence numbers, ACK fields, and congestion management.
+    /// For Steam: bypasses reliability features and sends packet directly.
+    /// Automatically fragments packets that exceed MTU size.
+    /// </summary>
+    private void CreateAndSendPacket() {
+        if (!TryTakeCurrentPacket(out var rawPacket, out var packetToSend, out var sequence)) return;
+
+        TrackSentPacket(sequence, packetToSend);
+        SendWithFragmentation(rawPacket, packetToSend.ContainsReliableData);
+    }
+
+    /// <summary>
+    /// Finalize the current update packet into raw bytes and replace it with a new, empty one.
+    /// </summary>
+    /// <param name="rawPacket">The raw bytes of the packet.</param>
+    /// <param name="packet">The finalized packet, kept for re-sending its reliable data if it gets lost.</param>
+    /// <param name="sequence">The sequence number the packet was sent with.</param>
+    /// <returns>True if the packet was created; false if creating it failed.</returns>
+    private bool TryTakeCurrentPacket(out Packet.Packet rawPacket, out TOutgoing packet, out ushort sequence) {
+        lock (Lock) {
+            PrepareCurrentPacket();
+
+            packet = CurrentUpdatePacket;
+            sequence = _localSequence;
+            if (!TryCreateRawPacket(packet, out rawPacket)) return false;
+
+            CurrentUpdatePacket = new TOutgoing();
+
+            // Increment the sequence under the same lock that stamped it, so concurrent senders (send loop, slice
+            // packets, final flush) never reuse it. For Steam it is only used for RTT tracking.
+            _localSequence++;
+            return true;
+        }
+    }
+
+    /// <summary>
+    /// Stamp the given packet with sequence and ACK data when the transport requires it, and serialize it. Must be
+    /// called while holding <see cref="Lock"/>.
+    /// </summary>
+    /// <param name="packet">The packet to serialize.</param>
+    /// <param name="rawPacket">The raw bytes of the packet.</param>
+    /// <returns>True if the packet was created; false if creating it failed.</returns>
+    private bool TryCreateRawPacket(TOutgoing packet, out Packet.Packet rawPacket) {
+        rawPacket = new Packet.Packet();
+
+        // Transports requiring sequencing: Configure sequence and ACK data
+        if (_requiresSequencing) {
+            StampPacket(packet);
+        }
+
+        try {
+            packet.CreatePacket(rawPacket);
+            return true;
+        } catch (Exception e) {
+            Logger.Error($"Failed to create packet: {e}");
+            return false;
+        }
+    }
+
+    /// <summary>
+    /// Track the send time of a sent packet for RTT measurement, and its reliable data for re-sending if it gets lost.
+    /// </summary>
+    /// <param name="sequence">The sequence number the packet was sent with.</param>
+    /// <param name="packet">The sent packet.</param>
+    private void TrackSentPacket(ushort sequence, TOutgoing packet) {
+        // Track send time for RTT measurement (all transports)
+        _rttTracker?.OnSendPacket(sequence);
+
+        // Transports requiring sequencing: reliability tracking
+        if (_requiresSequencing && RequiresReliability) {
+            _reliabilityManager!.OnSendPacket(sequence, packet);
+        }
+    }
+
+    /// <summary>
+    /// Stamps the given packet with the next local sequence number, the last received remote sequence number and the
+    /// ACK field. Only used for UDP/HolePunch transports. Must be called while holding <see cref="Lock"/>.
+    /// </summary>
+    /// <param name="packet">The packet to stamp.</param>
+    private void StampPacket(TOutgoing packet) {
+        packet.Sequence = _localSequence;
+        packet.Ack = _sequenceTracker.RemoteSequence;
+        _sequenceTracker.FillAckField(packet.AckField);
+    }
+
+    /// <summary>
+    /// Sends a slice packet immediately, bypassing the gameplay send loop.
+    /// </summary>
+    private void SendSlicePacket(TOutgoing slicePacket) {
+        Packet.Packet rawPacket;
+        lock (Lock) {
+            if (!TryCreateRawPacket(slicePacket, out rawPacket)) return;
+
+            if (_requiresSequencing) {
+                _localSequence++;
+            }
+        }
+
+        SendPacket(rawPacket, slicePacket.ContainsReliableData);
     }
 
     /// <summary>
@@ -529,155 +439,118 @@ internal abstract class UpdateManager<TOutgoing, TPacketId>
     /// current update packet.
     /// </summary>
     /// <param name="lostPacket">The packet instance that was lost.</param>
-    public abstract void ResendReliableData(TOutgoing lostPacket);
-
-    /// <summary>
-    /// Sends the given packet over the corresponding medium.
-    /// </summary>
-    /// <param name="packet">The raw packet instance.</param>
-    /// <param name="isReliable">Whether the packet contains reliable data.</param>
-    private void SendPacket(Packet.Packet packet, bool isReliable) {
-        var buffer = packet.ToArray();
-        var length = buffer.Length;
-
-        lock (_transportSendLock) {
-            switch (_transportSender) {
-                case IReliableTransport reliableTransport when isReliable:
-                    reliableTransport.SendReliable(buffer, 0, length);
-                    break;
-
-                case IEncryptedTransport transport:
-                    transport.Send(buffer, 0, length);
-                    break;
-
-                case IReliableTransportClient reliableTransportClient when isReliable:
-                    reliableTransportClient.SendReliable(buffer, 0, length);
-                    break;
-
-                case IEncryptedTransportClient transportClient:
-                    transportClient.Send(buffer, 0, length);
-                    break;
-            }
+    public void ResendReliableData(TOutgoing lostPacket) {
+        // Transports with built-in reliability (e.g., Steam P2P) don't need app-level resending
+        if (!RequiresReliability) {
+            return;
         }
-    }
 
-    /// <summary>
-    /// Set (non-collection) addon data to be networked for the addon with the given ID.
-    /// </summary>
-    /// <param name="addonId">The ID of the addon.</param>
-    /// <param name="packetId">The ID of the packet data.</param>
-    /// <param name="packetIdSize">The size of the packet ID space.</param>
-    /// <param name="packetData">The packet data to send.</param>
-    public void SetAddonData(
-        byte addonId,
-        byte packetId,
-        byte packetIdSize,
-        IPacketData packetData
-    ) {
         lock (Lock) {
-            Packet.Packet.ValidateSize(packetData);
-            var addonPacketData = GetOrCreateAddonPacketData(addonId, packetIdSize);
-            addonPacketData.PacketData[packetId] = packetData;
+            CurrentUpdatePacket.SetLostReliableData(lostPacket);
         }
     }
 
     /// <summary>
-    /// Set addon data as a collection to be networked for the addon with the given ID.
+    /// Enqueues a packet to be sent reliably as a chunk to the destination.
     /// </summary>
-    /// <param name="addonId">The ID of the addon.</param>
-    /// <param name="packetId">The ID of the packet data.</param>
-    /// <param name="packetIdSize">The size of the packet ID space.</param>
-    /// <param name="packetData">The packet data to send.</param>
-    /// <typeparam name="TPacketData">The type of the packet data in the collection.</typeparam>
-    /// <exception cref="InvalidOperationException">Thrown if the packet data could not be added.</exception>
-    public void SetAddonDataAsCollection<TPacketData>(
-        byte addonId,
-        byte packetId,
-        byte packetIdSize,
-        TPacketData packetData
-    ) where TPacketData : IPacketData, new() {
+    /// <param name="packet">The packet to send.</param>
+    public void SendChunkPacket(Packet.Packet packet) => EnqueueChunkPacketAction?.Invoke(packet);
+
+    #endregion
+
+    #region Receiving
+
+    /// <summary>
+    /// Callback method for when a packet is received.
+    /// </summary>
+    /// <param name="packet">The received packet.</param>
+    /// <typeparam name="TIncoming">The type of the incoming packet.</typeparam>
+    /// <typeparam name="TOtherPacketId">The packet ID type of the incoming packet.</typeparam>
+    public void OnReceivePacket<TIncoming, TOtherPacketId>(TIncoming packet)
+        where TIncoming : UpdatePacket<TOtherPacketId>
+        where TOtherPacketId : Enum {
+        // Reset the connection timeout timer
+        _lastReceiveTime = DateTime.UtcNow;
+
+        // For Steam (no sequencing): Estimate RTT by completing the round-trip for last sent sequence.
+        // Note: _localSequence is post-incremented when a packet is stamped, so the last sequence
+        // that was tracked via OnSendPacket is (_localSequence - 1).
+        if (!_requiresSequencing) {
+            _rttTracker?.OnAckReceived((ushort) (_localSequence - 1));
+            return;
+        }
+
+        // Transports requiring sequencing: Handle congestion, sequence tracking, and deduplication
+        ProcessAcks(packet.Ack, packet.AckField);
+        _congestionManager?.OnReceivePacket();
+        TrackReceivedSequence<TIncoming, TOtherPacketId>(packet);
+    }
+
+    /// <summary>
+    /// Notify the RTT tracker and reliability manager of every sequence number the remote peer acknowledged: the
+    /// latest one and the ones set in the ACK field.
+    /// </summary>
+    /// <param name="ack">The latest sequence number the remote peer received.</param>
+    /// <param name="ackField">Bit i indicates whether the remote peer received sequence (ack - i - 1).</param>
+    private void ProcessAcks(ushort ack, bool[] ackField) {
+        NotifyAckReceived(ack);
+
+        for (ushort i = 0; i < ConnectionManager.AckSize; i++) {
+            if (ackField[i]) {
+                NotifyAckReceived((ushort) (ack - i - 1));
+            }
+        }
+    }
+
+    /// <summary>
+    /// Record the sequence number of the received packet for acknowledging it, and drop resend data in it that
+    /// already arrived in an earlier packet.
+    /// </summary>
+    /// <param name="packet">The received packet.</param>
+    /// <typeparam name="TIncoming">The type of the incoming packet.</typeparam>
+    /// <typeparam name="TOtherPacketId">The packet ID type of the incoming packet.</typeparam>
+    private void TrackReceivedSequence<TIncoming, TOtherPacketId>(TIncoming packet)
+        where TIncoming : UpdatePacket<TOtherPacketId>
+        where TOtherPacketId : Enum {
+        var sequence = packet.Sequence;
+
         lock (Lock) {
-            var addonPacketData = GetOrCreateAddonPacketData(addonId, packetIdSize);
-            var isNew = false;
+            // Add sequence to received set and manage window size
+            _sequenceTracker.AddReceived(sequence);
 
-            if (!addonPacketData.PacketData.TryGetValue(packetId, out var existingPacketData)) {
-                existingPacketData = new PacketDataCollection<TPacketData>();
-                addonPacketData.PacketData[packetId] = existingPacketData;
-                isNew = true;
-            }
+            // Check for duplicate resend data against the received sequences
+            packet.DropDuplicateResendData(_sequenceTracker.ReceivedSequences);
 
-            if (existingPacketData is not RawPacketDataCollection existingDataCollection) {
-                throw new InvalidOperationException("Could not add addon data with existing non-collection data");
-            }
-
-            var previousCount = existingDataCollection.DataInstances.Count;
-            if (packetData is RawPacketDataCollection packetDataAsCollection) {
-                existingDataCollection.DataInstances.AddRange(packetDataAsCollection.DataInstances);
-            } else {
-                existingDataCollection.DataInstances.Add(packetData);
-            }
-
-            try {
-                Packet.Packet.ValidateSize(existingPacketData);
-            } catch {
-                var addedCount = existingDataCollection.DataInstances.Count - previousCount;
-                if (addedCount > 0) {
-                    existingDataCollection.DataInstances.RemoveRange(previousCount, addedCount);
-                }
-
-                if (isNew) {
-                    addonPacketData.PacketData.Remove(packetId);
-                }
-
-                throw;
-            }
+            _sequenceTracker.UpdateRemoteSequence(sequence);
         }
     }
 
     /// <summary>
-    /// Either get or create an AddonPacketData instance for the given addon.
+    /// Notifies RTT tracker and reliability manager that an ACK was received for the given sequence.
     /// </summary>
-    /// <param name="addonId">The ID of the addon.</param>
-    /// <param name="packetIdSize">The size of the packet ID space.</param>
-    /// <returns>The addon packet data instance.</returns>
-    private AddonPacketData GetOrCreateAddonPacketData(byte addonId, byte packetIdSize) {
-        if (CurrentUpdatePacket.TryGetSendingAddonPacketData(addonId, out var addonPacketData)) {
-            return addonPacketData;
-        }
+    /// <param name="sequence">The acknowledged sequence number.</param>
+    private void NotifyAckReceived(ushort sequence) {
+        _rttTracker?.OnAckReceived(sequence);
+        _reliabilityManager?.OnAckReceived(sequence);
+    }
 
-        addonPacketData = new AddonPacketData(packetIdSize);
-        CurrentUpdatePacket.SetSendingAddonPacketData(addonId, addonPacketData);
-        return addonPacketData;
+    #endregion
+
+    #region Subclass hooks
+
+    /// <summary>
+    /// Hook called while holding <see cref="Lock"/> right before the current packet is finalized and sent.
+    /// Subclasses can move deferred data into <see cref="CurrentUpdatePacket"/> here.
+    /// </summary>
+    protected virtual void PrepareCurrentPacket() {
     }
 
     /// <summary>
-    /// Sends a slice packet immediately, bypassing the gameplay send loop.
+    /// Hook called while holding <see cref="Lock"/> when the update manager is reset. Subclasses should drop any
+    /// deferred data that was not yet moved into a packet.
     /// </summary>
-    protected void SendSlicePacket(TOutgoing slicePacket) {
-        var rawPacket = new Packet.Packet();
-        lock (Lock) {
-            if (_requiresSequencing) {
-                slicePacket.Sequence = _localSequence;
-                slicePacket.Ack = _remoteSequence;
-
-                var ackField = slicePacket.AckField;
-                for (ushort i = 0; i < ConnectionManager.AckSize; i++) {
-                    var pastSequence = (ushort) (_remoteSequence - i - 1);
-                    ackField[i] = _receivedSequences!.Contains(pastSequence);
-                }
-            }
-
-            try {
-                slicePacket.CreatePacket(rawPacket);
-            } catch (Exception e) {
-                Logger.Error($"Failed to create slice packet: {e}");
-                return;
-            }
-
-            if (_requiresSequencing)
-                _localSequence++;
-        }
-
-        SendPacket(rawPacket, slicePacket.ContainsReliableData);
+    protected virtual void ClearPendingData() {
     }
+
+    #endregion
 }
