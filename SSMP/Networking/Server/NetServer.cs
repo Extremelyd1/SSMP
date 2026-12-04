@@ -72,9 +72,11 @@ internal class NetServer : INetServer {
     private readonly ConcurrentDictionary<IPEndPoint, Stopwatch> _throttledClients;
 
     /// <summary>
-    /// Concurrent queue that contains received data from a client ready for processing.
+    /// Concurrent queue that contains received data from a client ready for processing. Replaced on every start and
+    /// captured by the receive callbacks and the processing thread of that start, so data that a stopping transport
+    /// still delivers ends up in a queue that is no longer processed.
     /// </summary>
-    private readonly ConcurrentQueue<ReceivedData> _receivedQueue;
+    private ConcurrentQueue<ReceivedData> _receivedQueue;
 
     /// <summary>
     /// Wait handle for inter-thread signaling when new data is ready to be processed.
@@ -167,18 +169,22 @@ internal class NetServer : INetServer {
     private void StartProcessingThread() {
         _taskTokenSource = new CancellationTokenSource();
 
+        _receivedQueue = new ConcurrentQueue<ReceivedData>();
+
+        var queue = _receivedQueue;
         var token = _taskTokenSource.Token;
-        _processingThread = new Thread(() => StartProcessing(token)) { IsBackground = true };
+        _processingThread = new Thread(() => StartProcessing(queue, token)) { IsBackground = true };
         _processingThread.Start();
     }
 
     /// <summary>
     /// Callback when a new client connects via any transport.
-    /// Subscribe to the client's data event and enqueue received data.
+    /// Subscribe to the client's data event and enqueue received data in the queue of the current start.
     /// </summary>
     private void OnClientConnected(IEncryptedTransportClient transportClient) {
+        var queue = _receivedQueue;
         transportClient.DataReceivedEvent += (buffer, length) => {
-            _receivedQueue.Enqueue(
+            queue.Enqueue(
                 new ReceivedData {
                     TransportClient = transportClient,
                     Buffer = buffer,
@@ -192,15 +198,16 @@ internal class NetServer : INetServer {
     /// <summary>
     /// Starts processing queued network data.
     /// </summary>
+    /// <param name="queue">The queue with the received data of this start.</param>
     /// <param name="token">The cancellation token for checking whether this task is requested to cancel.</param>
-    private void StartProcessing(CancellationToken token) {
+    private void StartProcessing(ConcurrentQueue<ReceivedData> queue, CancellationToken token) {
         WaitHandle[] waitHandles = [_processingWaitHandle, token.WaitHandle];
 
         while (!token.IsCancellationRequested) {
             WaitHandle.WaitAny(waitHandles);
 
             // Process all available items in one go
-            while (_receivedQueue.TryDequeue(out var receivedData)) {
+            while (queue.TryDequeue(out var receivedData)) {
                 if (token.IsCancellationRequested) break;
 
                 // One bad entry must not kill the thread that processes every client
@@ -569,10 +576,6 @@ internal class NetServer : INetServer {
 
         // Deregister the client info handler to prevent leaks when restarting the server
         _packetManager.DeregisterServerConnectionPacketHandler(ServerConnectionPacketId.ClientInfo);
-
-        // Cleared before the clients, so a processing thread that missed the join finds less stale data
-        while (_receivedQueue.TryDequeue(out _)) {
-        }
 
         DisposeAllClients();
 
