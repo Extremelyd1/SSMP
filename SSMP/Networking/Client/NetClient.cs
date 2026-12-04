@@ -80,11 +80,6 @@ internal class NetClient : INetClient {
     private readonly ClientConnectionManager _connectionManager;
 
     /// <summary>
-    /// Byte array containing received data that was not included in a packet object yet.
-    /// </summary>
-    private byte[]? _leftoverData;
-
-    /// <summary>
     /// Lock object for synchronizing connection state changes. Never held while waiting on another thread.
     /// </summary>
     private readonly object _connectionLock = new();
@@ -121,6 +116,23 @@ internal class NetClient : INetClient {
     /// resources. Guarded by <see cref="_connectionLock"/>.
     /// </summary>
     private int _pendingTeardowns;
+
+    /// <summary>
+    /// Lock that is held while received data is processed. The teardown takes it once before resetting the shared
+    /// resources, so data that is still being processed for an ended connection finishes first.
+    /// </summary>
+    private readonly object _receiveLock = new();
+
+    /// <summary>
+    /// The ID of the attempt whose received data is being processed. Guarded by <see cref="_receiveLock"/>.
+    /// </summary>
+    private long _receivingAttemptId;
+
+    /// <summary>
+    /// The timeout callback subscribed to the update manager, which knows the attempt it belongs to. Guarded by
+    /// <see cref="_resourceLock"/>.
+    /// </summary>
+    private Action? _timeoutHandler;
 
     /// <summary>
     /// Construct the net client with the given packet manager.
@@ -231,9 +243,13 @@ internal class NetClient : INetClient {
         List<AddonData> addonData,
         IEncryptedTransport transport
     ) {
+        // The callback carries the attempt and its own leftover data, so data that an old transport delivers late
+        // is dropped and cannot mix with the data of a new connection
+        byte[]? leftoverData = null;
+        Action<byte[], int> receiveHandler = (buffer, length) =>
+            OnReceiveData(attemptId, buffer, length, ref leftoverData);
+
         try {
-            // The callback carries the attempt, so data that a later attempt's transport delivers late is dropped
-            Action<byte[], int> receiveHandler = (buffer, length) => OnReceiveData(attemptId, buffer, length);
             if (!TryClaimTransport(attemptId, transport, receiveHandler)) return;
 
             // Use the parameter from here on, since _transport is cleared by a concurrent disconnect
@@ -241,20 +257,33 @@ internal class NetClient : INetClient {
             transport.Connect(address, port);
 
             StartConnection(attemptId, transport, receiveHandler, username, authKey, addonData);
-        } catch (TlsTimeoutException) {
-            Logger.Info("DTLS connection timed out");
-            HandleConnectFailed(attemptId, new ConnectionFailedResult { Reason = ConnectionFailedReason.TimedOut });
-        } catch (SocketException e) {
-            Logger.Error($"Failed to connect due to SocketException:\n{e}");
-            HandleConnectFailed(
-                attemptId, new ConnectionFailedResult { Reason = ConnectionFailedReason.SocketException }
-            );
-        } catch (IOException e) {
-            Logger.Error($"Failed to connect due to IOException:\n{e}");
-            HandleConnectFailed(attemptId, new ConnectionFailedResult { Reason = ConnectionFailedReason.IOException });
         } catch (Exception e) {
-            Logger.Error($"Unexpected error during connection:\n{e}");
-            HandleConnectFailed(attemptId, new ConnectionFailedResult { Reason = ConnectionFailedReason.IOException });
+            // An attempt that was already ended or replaced has no teardown left that closes this transport
+            if (!HandleConnectFailed(attemptId, CreateFailedResult(e))) {
+                CloseTransport(transport, receiveHandler);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Create the failed result for an exception thrown while connecting, and log it.
+    /// </summary>
+    /// <param name="exception">The exception that was thrown.</param>
+    /// <returns>The result describing why the connection failed.</returns>
+    private static ConnectionFailedResult CreateFailedResult(Exception exception) {
+        switch (exception) {
+            case TlsTimeoutException:
+                Logger.Info("DTLS connection timed out");
+                return new ConnectionFailedResult { Reason = ConnectionFailedReason.TimedOut };
+            case SocketException:
+                Logger.Error($"Failed to connect due to SocketException:\n{exception}");
+                return new ConnectionFailedResult { Reason = ConnectionFailedReason.SocketException };
+            case IOException:
+                Logger.Error($"Failed to connect due to IOException:\n{exception}");
+                return new ConnectionFailedResult { Reason = ConnectionFailedReason.IOException };
+            default:
+                Logger.Error($"Unexpected error during connection:\n{exception}");
+                return new ConnectionFailedResult { Reason = ConnectionFailedReason.IOException };
         }
     }
 
@@ -312,8 +341,8 @@ internal class NetClient : INetClient {
                 _chunkSender.Start();
                 EnterPreAuthChunkMode();
 
-                // Subscribes all connection methods to timeout events
-                UpdateManager.TimeoutEvent += OnConnectTimedOut;
+                _timeoutHandler = () => OnTimedOut(attemptId);
+                UpdateManager.TimeoutEvent += _timeoutHandler;
 
                 _connectionManager.StartConnection(username, authKey, addonData);
                 return;
@@ -416,13 +445,12 @@ internal class NetClient : INetClient {
             receiveHandler = _receiveHandler;
             _transport = null;
             _receiveHandler = null;
-            _leftoverData = null;
             return true;
         }
     }
 
     /// <summary>
-    /// Tear down an ended connection, clear the addon handlers and optionally notify listeners.
+    /// Tear down an ended connection and optionally notify listeners.
     /// </summary>
     /// <param name="transport">The transport of the connection, if any.</param>
     /// <param name="receiveHandler">The receive callback subscribed to the transport, if any.</param>
@@ -439,9 +467,6 @@ internal class NetClient : INetClient {
         } finally {
             EndPendingTeardown();
         }
-
-        // Clear all client addon packet handlers, because their IDs become invalid
-        _packetManager.ClearClientAddonUpdatePacketHandlers();
 
         // Fire DisconnectEvent on main thread for all disconnects (internal or explicit)
         // This provides a consistent notification for observers to clean up resources
@@ -461,18 +486,26 @@ internal class NetClient : INetClient {
     }
 
     /// <summary>
-    /// Stop the update manager and chunk transfer, and close the given transport. Each step is tried on its own, so
-    /// one failing step cannot leave the transport open. Must be called while holding <see cref="_resourceLock"/>.
+    /// Stop the update manager and chunk transfer, clear the addon packet handlers and close the given transport.
+    /// Each step is tried on its own, so one failing step does not skip the others. Must be called while holding
+    /// <see cref="_resourceLock"/>.
     /// </summary>
     /// <param name="transport">The transport to close, if any.</param>
     /// <param name="receiveHandler">The receive callback subscribed to the transport, if any.</param>
     private void TearDownConnection(IEncryptedTransport? transport, Action<byte[], int>? receiveHandler) {
+        // Data that was still being processed for the ended connection finishes first, later data is dropped
+        lock (_receiveLock) {
+        }
+
         TryCleanup(UpdateManager.StopUpdates, "stopping updates");
-        UpdateManager.TimeoutEvent -= OnConnectTimedOut;
-        UpdateManager.TimeoutEvent -= OnUpdateTimedOut;
+        UpdateManager.TimeoutEvent -= _timeoutHandler;
+        _timeoutHandler = null;
         TryCleanup(_chunkSender.Stop, "stopping the chunk sender");
         TryCleanup(_chunkReceiver.Reset, "resetting the chunk receiver");
         EnterPreAuthChunkMode();
+
+        // Their IDs become invalid with the connection
+        TryCleanup(_packetManager.ClearClientAddonUpdatePacketHandlers, "clearing the addon packet handlers");
 
         if (transport != null) {
             CloseTransport(transport, receiveHandler);
@@ -513,19 +546,24 @@ internal class NetClient : INetClient {
     /// <param name="attemptId">The ID of the attempt whose transport received the data.</param>
     /// <param name="buffer">Byte array containing the received bytes.</param>
     /// <param name="length">The number of bytes in the <paramref name="buffer"/>.</param>
-    private void OnReceiveData(long attemptId, byte[] buffer, int length) {
-        if (Interlocked.Read(ref _attemptId) != attemptId || ConnectionStatus == ClientConnectionStatus.NotConnected) {
-            Logger.Debug("Received data for a connection that already ended, ignoring");
-            return;
-        }
+    /// <param name="leftoverData">Received data of this attempt that was not included in a packet yet.</param>
+    private void OnReceiveData(long attemptId, byte[] buffer, int length, ref byte[]? leftoverData) {
+        lock (_receiveLock) {
+            if (Interlocked.Read(ref _attemptId) != attemptId ||
+                ConnectionStatus == ClientConnectionStatus.NotConnected) {
+                Logger.Debug("Received data for a connection that already ended, ignoring");
+                return;
+            }
 
-        var packets = PacketManager.HandleReceivedData(buffer, length, ref _leftoverData);
+            _receivingAttemptId = attemptId;
+            var packets = PacketManager.HandleReceivedData(buffer, length, ref leftoverData);
 
-        foreach (var packet in packets) {
-            try {
-                HandleReceivedPacket(packet);
-            } catch (Exception e) {
-                Logger.Error($"Error processing incoming packet: {e}");
+            foreach (var packet in packets) {
+                try {
+                    HandleReceivedPacket(packet);
+                } catch (Exception e) {
+                    Logger.Error($"Error processing incoming packet: {e}");
+                }
             }
         }
     }
@@ -571,12 +609,22 @@ internal class NetClient : INetClient {
     }
 
     /// <summary>
-    /// Callback method for when the server answered the connection request.
+    /// Callback method for when the server answered the connection request. Runs on the receive thread inside
+    /// <see cref="OnReceiveData"/>, so the answer is tied to the attempt whose transport delivered it before it is
+    /// handled on the main thread.
     /// </summary>
     /// <param name="serverInfo">The server info with the connection result.</param>
     private void OnServerInfoReceived(ServerInfo serverInfo) {
-        var attemptId = Interlocked.Read(ref _attemptId);
+        var attemptId = _receivingAttemptId;
+        RaiseOnMainThread(() => HandleServerInfo(attemptId, serverInfo), nameof(HandleServerInfo));
+    }
 
+    /// <summary>
+    /// Accept or fail the given connection attempt with the answer of the server.
+    /// </summary>
+    /// <param name="attemptId">The ID of the connection attempt that the server answered.</param>
+    /// <param name="serverInfo">The server info with the connection result.</param>
+    private void HandleServerInfo(long attemptId, ServerInfo serverInfo) {
         if (serverInfo.ConnectionResult == ServerConnectionResult.Accepted) {
             OnConnectionAccepted(attemptId, serverInfo);
         } else {
@@ -597,15 +645,12 @@ internal class NetClient : INetClient {
 
             Logger.Debug("Connection to server accepted");
             ConnectionStatus = ClientConnectionStatus.Connected;
-
-            // De-register the "connect failed" and register the actual timeout handler if we time out
-            UpdateManager.TimeoutEvent -= OnConnectTimedOut;
-            UpdateManager.TimeoutEvent += OnUpdateTimedOut;
-
             EnterPostAuthChunkMode();
         }
 
-        RaiseOnMainThread(() => ConnectEvent?.Invoke(serverInfo), nameof(ConnectEvent));
+        RaiseOnMainThreadIfCurrent(
+            attemptId, ClientConnectionStatus.Connected, () => ConnectEvent?.Invoke(serverInfo), nameof(ConnectEvent)
+        );
     }
 
     /// <summary>
@@ -628,21 +673,24 @@ internal class NetClient : INetClient {
     }
 
     /// <summary>
-    /// Callback method for when the client connection fails. The timeout is subscribed per connection and removed in
-    /// the teardown, so it belongs to the current attempt.
+    /// Callback method for when the update manager of the given attempt times out. Fails the attempt while it is
+    /// connecting, or notifies listeners when it is connected.
     /// </summary>
-    private void OnConnectTimedOut() => HandleConnectFailed(
-        Interlocked.Read(ref _attemptId),
-        new ConnectionFailedResult {
-            Reason = ConnectionFailedReason.TimedOut
+    /// <param name="attemptId">The ID of the connection attempt that timed out.</param>
+    private void OnTimedOut(long attemptId) {
+        bool isConnected;
+        lock (_connectionLock) {
+            isConnected = IsCurrentAttempt(attemptId, ClientConnectionStatus.Connected);
         }
-    );
 
-    /// <summary>
-    /// Callback method for when the client times out while connected.
-    /// </summary>
-    private void OnUpdateTimedOut() {
-        RaiseOnMainThread(() => TimeoutEvent?.Invoke(), nameof(TimeoutEvent));
+        if (!isConnected) {
+            HandleConnectFailed(attemptId, new ConnectionFailedResult { Reason = ConnectionFailedReason.TimedOut });
+            return;
+        }
+
+        RaiseOnMainThreadIfCurrent(
+            attemptId, ClientConnectionStatus.Connected, () => TimeoutEvent?.Invoke(), nameof(TimeoutEvent)
+        );
     }
 
     /// <summary>
@@ -651,11 +699,44 @@ internal class NetClient : INetClient {
     /// </summary>
     /// <param name="attemptId">The ID of the connection attempt that failed.</param>
     /// <param name="result">The connection failed result containing failure details.</param>
-    private void HandleConnectFailed(long attemptId, ConnectionFailedResult result) {
-        if (!TryEndConnection(attemptId, true, out var transport, out var receiveHandler)) return;
+    /// <returns>True if this call ended the attempt; false if it no longer owned the connection.</returns>
+    private bool HandleConnectFailed(long attemptId, ConnectionFailedResult result) {
+        if (!TryEndConnection(attemptId, true, out var transport, out var receiveHandler)) return false;
 
         FinishDisconnect(transport, receiveHandler, shouldFireEvent: true);
-        RaiseOnMainThread(() => ConnectFailedEvent?.Invoke(result), nameof(ConnectFailedEvent));
+
+        // Ending the attempt moved the ID one up, so the event is skipped once a newer attempt has begun
+        RaiseOnMainThreadIfCurrent(
+            attemptId + 1,
+            ClientConnectionStatus.NotConnected,
+            () => ConnectFailedEvent?.Invoke(result),
+            nameof(ConnectFailedEvent)
+        );
+        return true;
+    }
+
+    /// <summary>
+    /// Raise an event on the main thread, if the given attempt still owns the connection in the given state by the
+    /// time the main thread runs it. A queued event of an earlier connection therefore cannot act on a later one.
+    /// </summary>
+    /// <param name="attemptId">The ID of the connection attempt that the event belongs to.</param>
+    /// <param name="status">The state the connection must still be in.</param>
+    /// <param name="raise">The action that raises the event.</param>
+    /// <param name="eventName">The name of the event, for logging.</param>
+    private void RaiseOnMainThreadIfCurrent(
+        long attemptId,
+        ClientConnectionStatus status,
+        Action raise,
+        string eventName
+    ) {
+        RaiseOnMainThread(() => {
+                lock (_connectionLock) {
+                    if (!IsCurrentAttempt(attemptId, status)) return;
+                }
+
+                raise();
+            }, eventName
+        );
     }
 
     /// <summary>
