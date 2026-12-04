@@ -3,6 +3,7 @@
 using System;
 using System.Buffers;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Diagnostics;
 using System.Threading;
 using SSMP.Logging;
@@ -113,7 +114,7 @@ internal sealed class ChunkSender : IDisposable {
     private int _currentSliceId;
 
     /// <summary>
-    /// Array of millisecond timestamps (using Environment.TickCount64) representing when the slice of the same index
+    /// Array of timestamps (from <see cref="Stopwatch.GetTimestamp"/>) representing when the slice of the same index
     /// was last sent. Used to enforce resend pacing.
     /// Allocated dynamically for the current chunk.
     /// </summary>
@@ -150,10 +151,16 @@ internal sealed class ChunkSender : IDisposable {
     private Thread? _senderThread;
 
     /// <summary>
-    /// Event that is called when we finish sending data. This is registered internally when the
-    /// <see cref="FinishSendingData"/> method is called, and we are waiting for the current chunk to finish sending.
+    /// A sender thread that was stopped but may not have exited yet. A new sender thread is only started after it
+    /// exited, because both threads would share the sending state. Guarded by <see cref="_lifecycleLock"/>.
     /// </summary>
-    private event Action? FinishSendingDataEvent;
+    private Thread? _stoppingThread;
+
+    /// <summary>
+    /// Callbacks from <see cref="FinishSendingData"/> that wait for the sender to go idle. Each is invoked once.
+    /// Guarded by <see cref="_stateLock"/>.
+    /// </summary>
+    private readonly List<Action> _finishCallbacks = [];
 
     /// <summary>
     /// Delegate for setting slice data in the update manager.
@@ -171,68 +178,147 @@ internal sealed class ChunkSender : IDisposable {
         _sliceWaitHandle = new ManualResetEventSlim();
     }
 
+    #region Lifecycle
+
     /// <summary>
-    /// Start the chunk sender by starting the thread that manages the chunk sending.
+    /// Start the chunk sender by starting the thread that manages the chunk sending. A sender thread that is still
+    /// running is stopped first.
     /// </summary>
     /// <exception cref="ObjectDisposedException">Thrown if the ChunkSender has been disposed.</exception>
     public void Start() {
-        lock (_lifecycleLock) {
-            lock (_stateLock) {
-                if (_isDisposed) {
-                    throw new ObjectDisposedException(
-                        nameof(ChunkSender), "Cannot start a disposed ChunkSender."
-                    );
-                }
-            }
-
-            _sendTaskTokenSource?.Cancel();
-            if (_senderThread is { IsAlive: true } && Thread.CurrentThread != _senderThread) {
-                _senderThread.Join();
-            }
-
-            _sendTaskTokenSource?.Dispose();
-            _sendTaskTokenSource = new CancellationTokenSource();
-
-            Reset();
-
-            var token = _sendTaskTokenSource.Token;
-            _senderThread = new Thread(() => StartSends(token)) {
-                IsBackground = true,
-                Name = "SSMP Chunk Sender Thread"
-            };
-            _senderThread.Start();
-        }
+        StopSenderThread();
+        StartSenderThread();
     }
 
     /// <summary>
     /// Stop the chunk sender by cancelling the send task.
     /// </summary>
     public void Stop() {
-        lock (_lifecycleLock) {
-            _sendTaskTokenSource?.Cancel();
-            if (_senderThread is { IsAlive: true } && Thread.CurrentThread != _senderThread) {
-                _senderThread.Join();
-            }
-
-            _sendTaskTokenSource?.Dispose();
-            _sendTaskTokenSource = null;
-
-            // Reset state to ensure clean slate on disconnect/stop
-            Reset();
-        }
+        StopSenderThread();
     }
 
     /// <summary>
     /// Dispose of the chunk sender and its owned disposable resources.
     /// </summary>
     public void Dispose() {
-        Stop();
-        lock (_stateLock) {
-            _isDisposed = true;
+        lock (_lifecycleLock) {
+            lock (_stateLock) {
+                if (_isDisposed) return;
+
+                // Marked first, so a concurrent Start cannot start a thread after the sender is stopped below
+                _isDisposed = true;
+            }
         }
+
+        StopSenderThread();
 
         _toSendPackets.Dispose();
         _sliceWaitHandle.Dispose();
+    }
+
+    /// <summary>
+    /// Throw if this chunk sender has been disposed. Must be called while holding <see cref="_lifecycleLock"/>.
+    /// </summary>
+    /// <exception cref="ObjectDisposedException">Thrown if the ChunkSender has been disposed.</exception>
+    private void ThrowIfDisposed() {
+        lock (_stateLock) {
+            if (_isDisposed) {
+                throw new ObjectDisposedException(nameof(ChunkSender), "Cannot start a disposed ChunkSender.");
+            }
+        }
+    }
+
+    /// <summary>
+    /// Start a new sender thread with a new cancellation token and a clean state, once a previous sender thread
+    /// that is still stopping has exited.
+    /// </summary>
+    /// <exception cref="ObjectDisposedException">Thrown if the ChunkSender has been disposed.</exception>
+    /// <exception cref="InvalidOperationException">Thrown if called from the sender thread that is stopping.
+    /// </exception>
+    private void StartSenderThread() {
+        while (true) {
+            Thread? stoppingThread;
+
+            lock (_lifecycleLock) {
+                ThrowIfDisposed();
+
+                // A concurrent Start already started a thread
+                if (_senderThread != null) return;
+
+                stoppingThread = _stoppingThread;
+                if (stoppingThread is not { IsAlive: true }) {
+                    // No other sender thread runs anymore, so the state can be reset and handed to a new one
+                    _stoppingThread = null;
+                    Reset();
+                    CreateSenderThread();
+                    return;
+                }
+            }
+
+            if (stoppingThread == Thread.CurrentThread) {
+                throw new InvalidOperationException("Cannot start the chunk sender from its own sender thread.");
+            }
+
+            // Waited outside the lock: the stopping thread may need the lock to finish, e.g. to stop from a finish
+            // callback
+            stoppingThread.Join();
+        }
+    }
+
+    /// <summary>
+    /// Create and start the sender thread with a new cancellation token. Must be called while holding
+    /// <see cref="_lifecycleLock"/>.
+    /// </summary>
+    private void CreateSenderThread() {
+        _sendTaskTokenSource = new CancellationTokenSource();
+
+        var token = _sendTaskTokenSource.Token;
+        _senderThread = new Thread(() => StartSends(token)) {
+            IsBackground = true,
+            Name = "SSMP Chunk Sender Thread"
+        };
+        _senderThread.Start();
+    }
+
+    /// <summary>
+    /// Cancel the sender thread, wait for it to exit unless called from it, and reset the state to a clean slate once
+    /// it has exited.
+    /// </summary>
+    private void StopSenderThread() {
+        Thread? senderThread;
+        CancellationTokenSource? tokenSource;
+
+        lock (_lifecycleLock) {
+            senderThread = _senderThread;
+            tokenSource = _sendTaskTokenSource;
+            _senderThread = null;
+            _sendTaskTokenSource = null;
+
+            // Remembered until it exits, so a Start in the meantime waits for it instead of sharing the state
+            if (senderThread != null) {
+                _stoppingThread = senderThread;
+            }
+        }
+
+        tokenSource?.Cancel();
+
+        // Joined outside the lock: the sender thread can call Stop itself from a finish callback, which needs the
+        // lock, so joining while holding it could deadlock
+        if (senderThread != null && senderThread != Thread.CurrentThread) {
+            senderThread.Join();
+        }
+
+        tokenSource?.Dispose();
+
+        lock (_lifecycleLock) {
+            // Only reset once no sender thread uses the state: not if a concurrent Start already started a new one,
+            // and not while the stopped thread is still running (when it stops itself from a finish callback, the
+            // next Start resets instead)
+            if (_senderThread == null && _stoppingThread is not { IsAlive: true }) {
+                _stoppingThread = null;
+                Reset();
+            }
+        }
     }
 
     /// <summary>
@@ -245,14 +331,12 @@ internal sealed class ChunkSender : IDisposable {
             _chunkSize = 0;
             _numSlices = 0;
             _numAckedSlices = 0;
-            _numInFlightSlices = 0;
-            _numInFlightBytes = 0;
             _queuedPacketsCount = 0;
             _currentSliceId = 0;
 
             ReleaseArrays();
             _currentChunkData = null;
-            FinishSendingDataEvent = null;
+            _finishCallbacks.Clear();
 
             // Clear the blocking collection under stateLock to prevent concurrent enqueue desynchronization
             while (_toSendPackets.TryTake(out _)) {
@@ -260,36 +344,24 @@ internal sealed class ChunkSender : IDisposable {
         }
     }
 
+    #endregion
+
+    #region Public sending API
+
     /// <summary>
     /// Finish sending data and call the given callback whenever the data is finished sending.
     /// </summary>
     /// <param name="callback">The callback to invoke.</param>
     public void FinishSendingData(Action callback) {
-        // If we aren't currently sending and the queue does not contain any packets to send, we immediately invoke
-        // the callback and return
-        var executeImmediately = false;
         lock (_stateLock) {
-            if (!_isSending && _queuedPacketsCount == 0) {
-                executeImmediately = true;
-            } else {
-                // Otherwise, we register the event
-                // We do it like this so we can deregister the event immediately after it is called, so it doesn't
-                // trigger
-                // more than once
-                Action? lambda = null;
-                lambda = () => {
-                    callback.Invoke();
-                    lock (_stateLock) {
-                        FinishSendingDataEvent -= lambda;
-                    }
-                };
-                FinishSendingDataEvent += lambda;
+            // Still sending, so the sender thread invokes it once it goes idle
+            if (_isSending || _queuedPacketsCount > 0) {
+                _finishCallbacks.Add(callback);
+                return;
             }
         }
 
-        if (executeImmediately) {
-            callback.Invoke();
-        }
+        callback.Invoke();
     }
 
     /// <summary>
@@ -316,50 +388,23 @@ internal sealed class ChunkSender : IDisposable {
     }
 
     /// <summary>
-    /// Process received slice acknowledgement data. First does sanity checks to see if we are actually sending a
-    /// chunk, whether the received chunk ID matches the currently sending chunk ID, and whether the number of slices
-    /// matches. Then for each of the slice indices in the acknowledgement array, it checks whether this is a newly
-    /// acknowledged slice and locally marks it as acknowledged.
+    /// Process received slice acknowledgement data for the chunk that is currently being sent, and wake the send loop
+    /// if any slice was newly acknowledged.
     /// </summary>
     /// <param name="sliceAckData">The received slice acknowledgement data.</param>
     public void ProcessReceivedData(SliceAckData sliceAckData) {
-        //Logger.Debug($"Received slice ack packet: {sliceAckData.ChunkId}, {sliceAckData.NumSlices}");
-
         lock (_stateLock) {
-            if (!_isSending || _acked == null) {
-                //Logger.Debug("Not sending a chunk, ignoring ack packet");
-                return;
-            }
-
-            if (_chunkId != sliceAckData.ChunkId) {
-                //Logger.Debug("Chunk ID of received ack packet does not correspond with currently sending chunk");
-                return;
-            }
-
-            if (_numSlices != sliceAckData.NumSlices) {
-                //Logger.Debug("Number of slices in ack packet does not correspond with local number of slices");
+            // Ignore acks while idle, and acks for another chunk
+            if (!_isSending || _acked == null ||
+                _chunkId != sliceAckData.ChunkId || _numSlices != sliceAckData.NumSlices) {
                 return;
             }
 
             var newAckProcessed = false;
-            for (var i = 0; i < _numSlices; i++) {
-                if (!sliceAckData.Acked[i] || _acked[i]) {
-                    continue;
+            for (var sliceId = 0; sliceId < _numSlices; sliceId++) {
+                if (sliceAckData.Acked[sliceId]) {
+                    newAckProcessed |= AcknowledgeSlice(sliceId);
                 }
-
-                _acked[i] = true;
-                _numAckedSlices += 1;
-                if (_sliceInFlight != null && _sliceInFlight[i]) {
-                    _sliceInFlight[i] = false;
-                    _numInFlightSlices -= 1;
-                    if (_sliceLengths != null) {
-                        _numInFlightBytes -= _sliceLengths[i];
-                    }
-                }
-
-                newAckProcessed = true;
-
-                //Logger.Debug($"Received acknowledgement for slice {i}, total acked: {_numAckedSlices}");
             }
 
             if (newAckProcessed) {
@@ -369,9 +414,36 @@ internal sealed class ChunkSender : IDisposable {
     }
 
     /// <summary>
+    /// Mark the given slice as acknowledged and take it out of flight. Must be called while holding
+    /// <see cref="_stateLock"/>.
+    /// </summary>
+    /// <param name="sliceId">The ID of the acknowledged slice.</param>
+    /// <returns>True if the slice was newly acknowledged; false if it already was.</returns>
+    private bool AcknowledgeSlice(int sliceId) {
+        if (_acked![sliceId]) return false;
+
+        _acked[sliceId] = true;
+        _numAckedSlices += 1;
+
+        if (_sliceInFlight != null && _sliceInFlight[sliceId]) {
+            _sliceInFlight[sliceId] = false;
+            _numInFlightSlices -= 1;
+            if (_sliceLengths != null) {
+                _numInFlightBytes -= _sliceLengths[sliceId];
+            }
+        }
+
+        return true;
+    }
+
+    #endregion
+
+    #region Sender thread
+
+    /// <summary>
     /// Start the sending process with the given cancellation token.
     /// We block on the collection to take a new packet to start sending. Once a packet is taken from the collection,
-    /// we calculate the chunk size and number of slices that we need to send. Then, wee go over the slices in
+    /// we calculate the chunk size and number of slices that we need to send. Then, we go over the slices in
     /// ascending order and send one with a given delay between each slice. Each slice that is acknowledged already
     /// is skipped in the sending order. If we have already sent a given slice less than a certain threshold ago, we
     /// also skip sending it. Once all slices have been acknowledged, we go back to blocking on the collection to wait
@@ -381,13 +453,16 @@ internal sealed class ChunkSender : IDisposable {
     private void StartSends(CancellationToken cancellationToken) {
         try {
             while (!cancellationToken.IsCancellationRequested) {
-                InvokeFinishCallbackIfIdle();
+                InvokeFinishCallbacks(TakeFinishCallbacksIfIdle());
+
+                // A finish callback can stop or dispose this sender, which also disposes the packet queue
+                if (cancellationToken.IsCancellationRequested) {
+                    break;
+                }
 
                 if (!TryTakeNextPacket(cancellationToken, out var packet)) {
                     continue;
                 }
-
-                //Logger.Debug("Successfully taken new packet from blocking collection, starting networking chunk");
 
                 if (!TryPrepareChunkForSending(packet)) {
                     continue;
@@ -401,7 +476,9 @@ internal sealed class ChunkSender : IDisposable {
 
                 AdvanceToNextChunk();
             }
-        } catch (Exception ex) when (ex is not OperationCanceledException) {
+        } catch (OperationCanceledException) {
+            // Stopping, nothing to report
+        } catch (Exception ex) {
             Logger.Error($"Fatal error in SSMP Chunk Sender background thread: {ex.Message}\n{ex.StackTrace}");
         } finally {
             lock (_stateLock) {
@@ -411,18 +488,32 @@ internal sealed class ChunkSender : IDisposable {
     }
 
     /// <summary>
-    /// If there are no packets currently queued, captures and invokes the registered
-    /// <see cref="FinishSendingDataEvent"/> so subscribers are notified that the sender has gone idle.
+    /// If there are no packets currently queued, take the waiting <see cref="FinishSendingData"/> callbacks, since the
+    /// sender has gone idle.
     /// </summary>
-    private void InvokeFinishCallbackIfIdle() {
-        Action? eventToInvoke = null;
+    /// <returns>The callbacks to invoke, or an empty array if the sender is not idle or none are waiting.</returns>
+    private Action[] TakeFinishCallbacksIfIdle() {
         lock (_stateLock) {
-            if (_queuedPacketsCount == 0) {
-                eventToInvoke = FinishSendingDataEvent;
+            if (_queuedPacketsCount > 0 || _finishCallbacks.Count == 0) return [];
+
+            var callbacks = _finishCallbacks.ToArray();
+            _finishCallbacks.Clear();
+            return callbacks;
+        }
+    }
+
+    /// <summary>
+    /// Invoke the given finish callbacks. A throwing callback is logged, so it cannot kill the sender thread.
+    /// </summary>
+    /// <param name="callbacks">The callbacks to invoke.</param>
+    private static void InvokeFinishCallbacks(Action[] callbacks) {
+        foreach (var callback in callbacks) {
+            try {
+                callback.Invoke();
+            } catch (Exception ex) {
+                Logger.Error($"Error in chunk sender finish callback: {ex}");
             }
         }
-
-        eventToInvoke?.Invoke();
     }
 
     /// <summary>
@@ -442,122 +533,163 @@ internal sealed class ChunkSender : IDisposable {
     }
 
     /// <summary>
-    /// Serializes the packet and initializes all per-chunk sending state (slice count, rented pacing/ack arrays,
-    /// slice length table). On any validation failure or exception, cleans up after itself and decrements the
-    /// queued-packet count exactly once.
+    /// Serializes the packet and starts sending it as the current chunk. Takes the packet off the queue count in
+    /// every case, also when it is rejected.
     /// </summary>
     /// <param name="packet">The packet to prepare for chunked sending.</param>
     /// <returns>True if the chunk is ready to send; false if it was rejected or failed to serialize.</returns>
     private bool TryPrepareChunkForSending(Packet.Packet packet) {
-        var decremented = false;
+        var chunkData = SerializeChunk(packet);
+        var isValid = chunkData != null && IsValidChunkSize(chunkData.Length);
+
+        lock (_stateLock) {
+            // Taking the packet off the queue count and starting the chunk happen together, so FinishSendingData
+            // never sees the sender as idle in between
+            _queuedPacketsCount--;
+            if (isValid) {
+                BeginChunk(chunkData!);
+            }
+        }
+
+        return isValid;
+    }
+
+    /// <summary>
+    /// Serialize the given packet into the raw bytes of a chunk.
+    /// </summary>
+    /// <param name="packet">The packet to serialize.</param>
+    /// <returns>The raw bytes, or null if serialization failed.</returns>
+    private static byte[]? SerializeChunk(Packet.Packet packet) {
         try {
-            var packetBytes = packet.ToArray();
-
-            switch (packetBytes.Length) {
-                // Skip over chunks that exceed the maximum size that our system can handle
-                case > ConnectionManager.MaxChunkSize: {
-                    Logger.Error($"Could not send packet that exceeds max chunk size: {packetBytes.Length}");
-                    lock (_stateLock) {
-                        _queuedPacketsCount--;
-                        decremented = true;
-                    }
-
-                    return false;
-                }
-                case 0: {
-                    Logger.Error("Cannot send an empty chunk packet.");
-                    lock (_stateLock) {
-                        _queuedPacketsCount--;
-                        decremented = true;
-                    }
-
-                    return false;
-                }
-            }
-
-            lock (_stateLock) {
-                _queuedPacketsCount--;
-                decremented = true;
-                _chunkSize = packetBytes.Length;
-                _numSlices = _chunkSize / ConnectionManager.MaxSliceSize;
-                if (_chunkSize % ConnectionManager.MaxSliceSize != 0) {
-                    _numSlices += 1;
-                }
-
-                _isSending = true;
-                _acked = ArrayPool<bool>.Shared.Rent(_numSlices);
-                _sliceLastSentTicks = ArrayPool<long>.Shared.Rent(_numSlices);
-                _sliceInFlight = ArrayPool<bool>.Shared.Rent(_numSlices);
-                _sliceLengths = ArrayPool<int>.Shared.Rent(_numSlices);
-                Array.Clear(_acked, 0, _numSlices);
-                Array.Clear(_sliceLastSentTicks, 0, _numSlices);
-                Array.Clear(_sliceInFlight, 0, _numSlices);
-                _numAckedSlices = 0;
-                _numInFlightSlices = 0;
-                _numInFlightBytes = 0;
-                _currentSliceId = 0;
-
-                for (var sliceId = 0; sliceId < _numSlices; sliceId++) {
-                    var startIndex = sliceId * ConnectionManager.MaxSliceSize;
-                    _sliceLengths[sliceId] = System.Math.Min(
-                        ConnectionManager.MaxSliceSize,
-                        _chunkSize - startIndex
-                    );
-                }
-
-                // Reference the raw bytes from the packet dynamically
-                _currentChunkData = packetBytes;
-            }
-
-            return true;
+            return packet.ToArray();
         } catch (Exception ex) {
             Logger.Error($"Error serializing packet for chunk sending: {ex.Message}");
-            lock (_stateLock) {
-                if (!decremented) {
-                    _queuedPacketsCount--;
-                }
+            return null;
+        }
+    }
 
-                ReleaseArrays();
-                _currentChunkData = null;
-                _isSending = false;
+    /// <summary>
+    /// Check whether a chunk of the given size can be sent, logging why not if it cannot.
+    /// </summary>
+    /// <param name="chunkSize">The size of the chunk in bytes.</param>
+    /// <returns>True if the chunk is neither empty nor larger than the maximum chunk size.</returns>
+    private static bool IsValidChunkSize(int chunkSize) {
+        switch (chunkSize) {
+            case 0:
+                Logger.Error("Cannot send an empty chunk packet.");
+                return false;
+            case > ConnectionManager.MaxChunkSize:
+                Logger.Error($"Could not send packet that exceeds max chunk size: {chunkSize}");
+                return false;
+            default:
+                return true;
+        }
+    }
+
+    /// <summary>
+    /// Initializes the per-chunk sending state for the given data. Must be called while holding
+    /// <see cref="_stateLock"/>.
+    /// </summary>
+    /// <param name="chunkData">The raw bytes of the chunk.</param>
+    private void BeginChunk(byte[] chunkData) {
+        _currentChunkData = chunkData;
+        _chunkSize = chunkData.Length;
+        _numSlices = (_chunkSize + ConnectionManager.MaxSliceSize - 1) / ConnectionManager.MaxSliceSize;
+        _isSending = true;
+
+        _numAckedSlices = 0;
+        _numInFlightSlices = 0;
+        _numInFlightBytes = 0;
+        _currentSliceId = 0;
+
+        RentSliceArrays();
+    }
+
+    /// <summary>
+    /// Rent and clear the per-slice ack, pacing and in-flight arrays for the current chunk, and fill the slice length
+    /// table. Must be called while holding <see cref="_stateLock"/>.
+    /// </summary>
+    private void RentSliceArrays() {
+        _acked = ArrayPool<bool>.Shared.Rent(_numSlices);
+        _sliceLastSentTicks = ArrayPool<long>.Shared.Rent(_numSlices);
+        _sliceInFlight = ArrayPool<bool>.Shared.Rent(_numSlices);
+        _sliceLengths = ArrayPool<int>.Shared.Rent(_numSlices);
+        Array.Clear(_acked, 0, _numSlices);
+        Array.Clear(_sliceLastSentTicks, 0, _numSlices);
+        Array.Clear(_sliceInFlight, 0, _numSlices);
+
+        // Every slice is the maximum size, except the last one which holds the remainder
+        for (var sliceId = 0; sliceId < _numSlices; sliceId++) {
+            _sliceLengths[sliceId] = System.Math.Min(
+                ConnectionManager.MaxSliceSize,
+                _chunkSize - sliceId * ConnectionManager.MaxSliceSize
+            );
+        }
+    }
+
+    /// <summary>
+    /// Repeatedly sends the next due slice of the current chunk, pacing resends and waiting between attempts, until
+    /// every slice has been acknowledged, a slice fails to send, or the token is cancelled.
+    /// </summary>
+    /// <param name="cancellationToken">Token to cancel sending and the inter-slice wait.</param>
+    private void RunSliceSendLoop(CancellationToken cancellationToken) {
+        while (!cancellationToken.IsCancellationRequested) {
+            _sliceWaitHandle.Reset();
+
+            switch (GetNextSliceStep(out var waitMillis)) {
+                case SliceStep.Done:
+                    return;
+                case SliceStep.Send:
+                    if (!TrySendNextSlice()) return;
+                    break;
+                case SliceStep.Wait:
+                    if (!WaitForSliceUpdate(waitMillis, cancellationToken)) return;
+                    break;
+                default:
+                    throw new ArgumentOutOfRangeException(nameof(SliceStep), "Unknown slice step");
             }
+        }
+    }
 
+    /// <summary>
+    /// Send the slice at <see cref="_currentSliceId"/>. A slice that fails to send abandons the chunk, so one bad
+    /// slice cannot keep the sender retrying forever.
+    /// </summary>
+    /// <returns>True if the slice was sent; false if the chunk should be abandoned.</returns>
+    private bool TrySendNextSlice() {
+        try {
+            SendNextSlice();
+            return true;
+        } catch (OperationCanceledException) {
+            // Only expected while stopping, which ends the send loop anyway
+            return false;
+        } catch (Exception ex) {
+            Logger.Error($"Failed to send chunk slice, abandoning chunk: {ex}");
             return false;
         }
     }
 
     /// <summary>
-    /// Repeatedly sends the next due slice of the chunk currently being prepared, pacing resends and waiting
-    /// between attempts, until every slice has been acknowledged or the token is cancelled.
+    /// Wait until an acknowledgement arrives, the given time passes, or the token is cancelled.
     /// </summary>
-    /// <param name="cancellationToken">Token to cancel sending and the inter-slice wait.</param>
-    private void RunSliceSendLoop(CancellationToken cancellationToken) {
-        do {
-            _sliceWaitHandle.Reset();
-
-            if (TryGetNextSliceToSend(out var waitMillisNextSlice, out var completed)) {
-                SendNextSlice();
-                continue;
-            }
-
-            if (completed) {
-                break;
-            }
-
-            try {
-                _sliceWaitHandle.Wait(waitMillisNextSlice, cancellationToken);
-            } catch (OperationCanceledException) {
-                break;
-            }
-        } while (!cancellationToken.IsCancellationRequested);
+    /// <param name="waitMillis">The maximum time to wait in milliseconds, or <see cref="Timeout.Infinite"/>.</param>
+    /// <param name="cancellationToken">Token to cancel the wait.</param>
+    /// <returns>True if the wait ended normally; false if it was cancelled.</returns>
+    private bool WaitForSliceUpdate(int waitMillis, CancellationToken cancellationToken) {
+        try {
+            _sliceWaitHandle.Wait(waitMillis, cancellationToken);
+            return true;
+        } catch (OperationCanceledException) {
+            return false;
+        }
     }
 
     /// <summary>
     /// Advances to the next chunk ID and releases all per-chunk sending state now that the current chunk has
-    /// finished sending (fully acknowledged). Must only be called when not cancelled.
+    /// finished sending (fully acknowledged) or was abandoned after a send failure. Must only be called when not
+    /// cancelled.
     /// </summary>
     private void AdvanceToNextChunk() {
-        //Logger.Debug($"Incrementing chunk ID to: {_chunkId + 1}");
         lock (_stateLock) {
             _chunkId += 1;
             ReleaseArrays();
@@ -567,138 +699,137 @@ internal sealed class ChunkSender : IDisposable {
     }
 
     /// <summary>
-    /// Send the next slice, whose ID is <see cref="_currentSliceId"/>. This will figure out the start index of the
-    /// data in the array and copy the data into a new array for adding to the update packet.
+    /// Send the slice at <see cref="_currentSliceId"/> to the update manager.
     /// </summary>
     private void SendNextSlice() {
-        byte[]? currentChunkData;
-        int currentSliceId;
-        int numSlices;
-        byte chunkId;
-        int chunkSize;
+        var slice = TakeSliceToSend();
+        if (slice == null) return;
 
-        lock (_stateLock) {
-            if (_currentChunkData == null) return;
-            currentChunkData = _currentChunkData;
-            currentSliceId = _currentSliceId;
-            numSlices = _numSlices;
-            chunkId = _chunkId;
-            chunkSize = _chunkSize;
-        }
-
-        var startIndex = currentSliceId * ConnectionManager.MaxSliceSize;
-
-        int sliceLength;
-        // Figure out if the start index for the next slice would exceed the chunk size. If so, the length of the slice
-        // is less than the maximum slice size, which we need to calculate
-        if ((currentSliceId + 1) * ConnectionManager.MaxSliceSize > chunkSize) {
-            sliceLength = chunkSize - startIndex;
-        } else {
-            sliceLength = ConnectionManager.MaxSliceSize;
-        }
-
-        var sliceBytes = new byte[sliceLength];
-        Array.Copy(currentChunkData, startIndex, sliceBytes, 0, sliceLength);
-
-        lock (_stateLock) {
-            if (_sliceInFlight != null && !_sliceInFlight[currentSliceId]) {
-                _sliceInFlight[currentSliceId] = true;
-                _numInFlightSlices += 1;
-                _numInFlightBytes += sliceLength;
-            }
-
-            _sliceLastSentTicks?[currentSliceId] = Stopwatch.GetTimestamp();
-        }
-
-        _setSliceData.Invoke(chunkId, (ushort) currentSliceId, (ushort) numSlices, sliceBytes);
+        _setSliceData.Invoke(slice.ChunkId, slice.SliceId, slice.NumSlices, slice.Data);
     }
 
     /// <summary>
-    /// Try to get the next slice ID that we need to send. We simply iterate in ascending order over slice IDs until
-    /// we find one that is not yet acknowledged. Each iteration we check whether the number of acknowledged slices
-    /// equals the number of slices in the chunk, so we don't end up in an infinite loop.
+    /// Copy the slice at <see cref="_currentSliceId"/> out of the current chunk and mark it as sent.
     /// </summary>
-    /// <returns>True if a next slice could be found, false if all slices are acknowledged.</returns>
-    private bool TryGetNextSliceToSend(out int waitMillis, out bool completed) {
+    /// <returns>The slice to send, or null if the chunk was released.</returns>
+    private OutgoingSlice? TakeSliceToSend() {
+        lock (_stateLock) {
+            if (_currentChunkData == null || _sliceLengths == null) return null;
+
+            var sliceId = _currentSliceId;
+            var sliceLength = _sliceLengths[sliceId];
+            var data = new byte[sliceLength];
+            Array.Copy(_currentChunkData, sliceId * ConnectionManager.MaxSliceSize, data, 0, sliceLength);
+
+            MarkSliceSent(sliceId, sliceLength);
+            return new OutgoingSlice(_chunkId, (ushort) sliceId, (ushort) _numSlices, data);
+        }
+    }
+
+    /// <summary>
+    /// Mark the given slice as in flight and record when it was sent, for pacing its resend. Must be called while
+    /// holding <see cref="_stateLock"/>.
+    /// </summary>
+    /// <param name="sliceId">The ID of the sent slice.</param>
+    /// <param name="sliceLength">The length of the sent slice in bytes.</param>
+    private void MarkSliceSent(int sliceId, int sliceLength) {
+        if (_sliceInFlight != null && !_sliceInFlight[sliceId]) {
+            _sliceInFlight[sliceId] = true;
+            _numInFlightSlices += 1;
+            _numInFlightBytes += sliceLength;
+        }
+
+        _sliceLastSentTicks?[sliceId] = Stopwatch.GetTimestamp();
+    }
+
+    /// <summary>
+    /// Find out what the send loop should do next. Iterates over the slice IDs after the current one until it finds a
+    /// slice that is not yet acknowledged and is either due for a resend, or new and fits in the in-flight window.
+    /// </summary>
+    /// <param name="waitMillis">When waiting, the time until the earliest in-flight slice is due for a resend, or
+    /// <see cref="Timeout.Infinite"/> to wait for an acknowledgement.</param>
+    /// <returns>Whether to send the slice at <see cref="_currentSliceId"/>, wait, or stop because the chunk is
+    /// done.</returns>
+    private SliceStep GetNextSliceStep(out int waitMillis) {
         lock (_stateLock) {
             waitMillis = Timeout.Infinite;
-            completed = false;
 
+            // The chunk was released by a stop or reset, so wait for the cancellation that comes with it
             if (_acked == null || _sliceLengths == null || _sliceInFlight == null) {
-                return false;
+                return SliceStep.Wait;
             }
 
             if (_numAckedSlices == _numSlices) {
-                completed = true;
-                return false;
+                return SliceStep.Done;
             }
 
             for (var offset = 1; offset <= _numSlices; offset++) {
-                var candidateSliceId = (_currentSliceId + offset) % _numSlices;
-                if (_acked[candidateSliceId]) {
+                var sliceId = (_currentSliceId + offset) % _numSlices;
+                if (_acked[sliceId]) {
                     continue;
                 }
 
-                var sliceLength = _sliceLengths[candidateSliceId];
-                if (_sliceInFlight[candidateSliceId]) {
-                    if (_sliceLastSentTicks == null) {
-                        continue;
-                    }
+                // A new slice may only be sent while it fits in the in-flight window
+                if (!_sliceInFlight[sliceId]) {
+                    if (!HasWindowCapacity(_sliceLengths[sliceId])) continue;
 
-                    var lastSent = _sliceLastSentTicks[candidateSliceId];
-                    var elapsedMillis = lastSent == 0
-                        ? WaitMillisResendSlice
-                        : (Stopwatch.GetTimestamp() - lastSent) * 1000 / Stopwatch.Frequency;
-                    var remainingMillis = WaitMillisResendSlice - (int) elapsedMillis;
-                    if (remainingMillis <= 0) {
-                        _currentSliceId = candidateSliceId;
-                        return true;
-                    }
-
-                    waitMillis = waitMillis == Timeout.Infinite
-                        ? remainingMillis
-                        : System.Math.Min(waitMillis, remainingMillis);
-                    continue;
+                    _currentSliceId = sliceId;
+                    return SliceStep.Send;
                 }
 
-                if (!HasWindowCapacity(sliceLength)) {
-                    continue;
+                // An in-flight slice is resent once it went unacknowledged for long enough
+                var remainingMillis = GetMillisUntilResend(sliceId);
+                if (remainingMillis <= 0) {
+                    _currentSliceId = sliceId;
+                    return SliceStep.Send;
                 }
 
-                _currentSliceId = candidateSliceId;
-                return true;
+                waitMillis = waitMillis == Timeout.Infinite
+                    ? remainingMillis
+                    : System.Math.Min(waitMillis, remainingMillis);
             }
 
-            return false;
+            return SliceStep.Wait;
         }
     }
 
     /// <summary>
-    /// Return the rented ack and pacing arrays to the Shared ArrayPool.
+    /// Get the time until the given in-flight slice is due for a resend. Must be called while holding
+    /// <see cref="_stateLock"/>.
+    /// </summary>
+    /// <param name="sliceId">The ID of the in-flight slice.</param>
+    /// <returns>The remaining milliseconds, zero or less if the slice is due now.</returns>
+    private int GetMillisUntilResend(int sliceId) {
+        var lastSent = _sliceLastSentTicks?[sliceId] ?? 0;
+        if (lastSent == 0) return 0;
+
+        var elapsedMillis = (Stopwatch.GetTimestamp() - lastSent) * 1000 / Stopwatch.Frequency;
+        return WaitMillisResendSlice - (int) elapsedMillis;
+    }
+
+    /// <summary>
+    /// Return the rented ack, pacing, in-flight and slice length arrays to the shared pool.
     /// </summary>
     private void ReleaseArrays() {
-        if (_acked != null) {
-            ArrayPool<bool>.Shared.Return(_acked);
-            _acked = null;
-        }
-
-        if (_sliceLastSentTicks != null) {
-            ArrayPool<long>.Shared.Return(_sliceLastSentTicks);
-            _sliceLastSentTicks = null;
-        }
-
-        if (_sliceInFlight != null) {
-            ArrayPool<bool>.Shared.Return(_sliceInFlight);
-            _sliceInFlight = null;
-        }
-
-        if (_sliceLengths != null) {
-            ArrayPool<int>.Shared.Return(_sliceLengths);
-            _sliceLengths = null;
-        }
+        ReturnToPool(ref _acked);
+        ReturnToPool(ref _sliceLastSentTicks);
+        ReturnToPool(ref _sliceInFlight);
+        ReturnToPool(ref _sliceLengths);
 
         _numInFlightSlices = 0;
         _numInFlightBytes = 0;
+    }
+
+    /// <summary>
+    /// Return the given rented array to the shared pool, if any, and clear the reference to it.
+    /// </summary>
+    /// <param name="array">The rented array.</param>
+    /// <typeparam name="T">The element type of the array.</typeparam>
+    private static void ReturnToPool<T>(ref T[]? array) {
+        if (array == null) return;
+
+        ArrayPool<T>.Shared.Return(array);
+        array = null;
     }
 
     /// <summary>
@@ -708,4 +839,29 @@ internal sealed class ChunkSender : IDisposable {
         return _numInFlightSlices < MaxInFlightSlices &&
                _numInFlightBytes + sliceLength <= MaxInFlightBytes;
     }
+
+    #endregion
+}
+
+/// <summary>
+/// A slice of a chunk, copied out of the chunk and ready to be sent.
+/// </summary>
+/// <param name="ChunkId">The ID of the chunk the slice belongs to.</param>
+/// <param name="SliceId">The ID of the slice within the chunk.</param>
+/// <param name="NumSlices">The number of slices in the chunk.</param>
+/// <param name="Data">The raw bytes of the slice.</param>
+internal sealed record OutgoingSlice(byte ChunkId, ushort SliceId, ushort NumSlices, byte[] Data);
+
+/// <summary>
+/// What the send loop of <see cref="ChunkSender"/> should do next for the chunk it is sending.
+/// </summary>
+internal enum SliceStep {
+    /// <summary>The next due slice was selected and should be sent.</summary>
+    Send,
+
+    /// <summary>No slice is due yet, so wait for an acknowledgement or the next resend.</summary>
+    Wait,
+
+    /// <summary>Every slice of the chunk is acknowledged.</summary>
+    Done
 }

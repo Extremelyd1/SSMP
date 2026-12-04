@@ -337,6 +337,10 @@ internal sealed class ChunkReceiver {
 
     /// <summary>
     /// Send acknowledgement data containing the boolean array of all slices that have been acknowledged thus far.
+    /// The live received array is handed over instead of a copy per accepted slice. It is not a snapshot: the update
+    /// manager serializes it later, so the acknowledgement may already include slices received after this call. That
+    /// is safe, because a value only ever changes from false to true, every true is a slice that really arrived, and
+    /// a new chunk gets a new array instead of reusing this one.
     /// </summary>
     private void SendAckData() {
         var shouldSendAck = false;
@@ -349,8 +353,7 @@ internal sealed class ChunkReceiver {
                 shouldSendAck = true;
                 ackChunkId = _chunkId.Value;
                 ackNumSlices = (ushort) _numSlices;
-                ackedSlices = new bool[_numSlices];
-                Array.Copy(_received, ackedSlices, _numSlices);
+                ackedSlices = _received;
             }
         }
 
