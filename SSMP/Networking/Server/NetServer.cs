@@ -52,12 +52,17 @@ internal class NetServer : INetServer {
     private readonly object _clientsLock = new();
 
     /// <summary>
-    /// Transport clients mapped to their removed client, so data they sent that is still queued cannot create a new
+    /// Transport clients whose client was removed, so data they sent that is still queued cannot create a new
     /// client. Compared by object identity, which relies on the transports creating a new transport client for every
     /// new connection; a reused one would be ignored. Weak, so entries disappear together with their transport client.
     /// Written under <see cref="_clientsLock"/>.
     /// </summary>
-    private readonly ConditionalWeakTable<IEncryptedTransportClient, NetServerClient> _retiredTransportClients = new();
+    private readonly ConditionalWeakTable<IEncryptedTransportClient, object> _retiredTransportClients = new();
+
+    /// <summary>
+    /// The value stored for a retired transport client in <see cref="_retiredTransportClients"/>.
+    /// </summary>
+    private static readonly object RetiredMarker = new();
 
     /// <summary>
     /// Dictionary for throttling clients by their endpoint.
@@ -150,24 +155,10 @@ internal class NetServer : INetServer {
         try {
             _transportServer.Start(port);
         } catch {
-            RollBackStart();
+            // The transport server may have started part of itself and clients may already have connected
+            TearDown();
             throw;
         }
-    }
-
-    /// <summary>
-    /// Undo the parts of <see cref="Start"/> that ran before the transport server failed to start.
-    /// </summary>
-    private void RollBackStart() {
-        IsStarted = false;
-
-        if (_transportServer != null) {
-            _transportServer.ClientConnectedEvent -= OnClientConnected;
-            _transportServer = null;
-        }
-
-        StopProcessingThread();
-        _packetManager.DeregisterServerConnectionPacketHandler(ServerConnectionPacketId.ClientInfo);
     }
 
     /// <summary>
@@ -322,8 +313,22 @@ internal class NetServer : INetServer {
             _clientsByTransport[transportClient] = netServerClient;
         }
 
-        StartClient(netServerClient);
-        return netServerClient;
+        return TryStartClient(netServerClient) ? netServerClient : null;
+    }
+
+    /// <summary>
+    /// Start the given client, unless it was removed in the meantime. A client that fails to start is removed.
+    /// </summary>
+    /// <param name="client">The client to start.</param>
+    /// <returns>True if the client started; false if it was removed.</returns>
+    private bool TryStartClient(NetServerClient client) {
+        try {
+            return client.TryStart(() => StartClient(client));
+        } catch (Exception e) {
+            Logger.Error($"Failed to start client {client.Id}: {e}");
+            RemoveClient(client);
+            return false;
+        }
     }
 
     /// <summary>
@@ -372,7 +377,7 @@ internal class NetServer : INetServer {
 
             _clientsById.TryRemove(client.Id, out _);
             _clientsByTransport.TryRemove(client.TransportClient, out _);
-            _retiredTransportClients.AddOrUpdate(client.TransportClient, client);
+            _retiredTransportClients.AddOrUpdate(client.TransportClient, RetiredMarker);
         }
 
         // Each step on its own, so a failing dispose does not leave the transport client connected
@@ -547,6 +552,17 @@ internal class NetServer : INetServer {
 
         Logger.Info("Stopping NetServer");
 
+        TearDown();
+
+        // Invoke the shutdown event to notify all registered parties of the shutdown
+        ShutdownEvent?.Invoke();
+    }
+
+    /// <summary>
+    /// Stop the processing thread, the clients and the transport server, and clear all state, so the server can be
+    /// started again.
+    /// </summary>
+    private void TearDown() {
         IsStarted = false;
 
         StopProcessingThread();
@@ -559,7 +575,7 @@ internal class NetServer : INetServer {
         // Stop transport AFTER disconnecting clients to ensure we can send disconnect packets
         if (_transportServer != null) {
             _transportServer.ClientConnectedEvent -= OnClientConnected;
-            _transportServer.Stop();
+            TryCleanup(_transportServer.Stop, "stopping the transport server");
         }
 
         // Reset client IDs so the next session starts from 0
@@ -569,9 +585,6 @@ internal class NetServer : INetServer {
         _throttledClients.Clear();
         while (_receivedQueue.TryDequeue(out _)) {
         }
-
-        // Invoke the shutdown event to notify all registered parties of the shutdown
-        ShutdownEvent?.Invoke();
     }
 
     /// <summary>
