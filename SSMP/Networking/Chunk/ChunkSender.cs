@@ -282,30 +282,31 @@ internal sealed class ChunkSender : IDisposable {
 
     /// <summary>
     /// Cancel the sender thread, wait for it to exit unless called from it, and reset the state to a clean slate once
-    /// it has exited.
+    /// it has exited. Also waits for a thread that an earlier, concurrent call is still stopping.
     /// </summary>
     private void StopSenderThread() {
-        Thread? senderThread;
+        Thread? threadToWaitFor;
         CancellationTokenSource? tokenSource;
 
         lock (_lifecycleLock) {
-            senderThread = _senderThread;
             tokenSource = _sendTaskTokenSource;
-            _senderThread = null;
             _sendTaskTokenSource = null;
 
-            // Remembered until it exits, so a Start in the meantime waits for it instead of sharing the state
-            if (senderThread != null) {
-                _stoppingThread = senderThread;
+            // Remembered until it exits, so a Start or a second Stop in the meantime waits for it as well
+            if (_senderThread != null) {
+                _stoppingThread = _senderThread;
+                _senderThread = null;
             }
+
+            threadToWaitFor = _stoppingThread;
         }
 
         tokenSource?.Cancel();
 
         // Joined outside the lock: the sender thread can call Stop itself from a finish callback, which needs the
         // lock, so joining while holding it could deadlock
-        if (senderThread != null && senderThread != Thread.CurrentThread) {
-            senderThread.Join();
+        if (threadToWaitFor != null && threadToWaitFor != Thread.CurrentThread) {
+            threadToWaitFor.Join();
         }
 
         tokenSource?.Dispose();
@@ -326,6 +327,9 @@ internal sealed class ChunkSender : IDisposable {
     /// </summary>
     private void Reset() {
         lock (_stateLock) {
+            // The packet queue is already disposed, and nothing will run on this sender again
+            if (_isDisposed) return;
+
             _isSending = false;
             _chunkId = 0;
             _chunkSize = 0;
@@ -349,7 +353,8 @@ internal sealed class ChunkSender : IDisposable {
     #region Public sending API
 
     /// <summary>
-    /// Finish sending data and call the given callback whenever the data is finished sending.
+    /// Call the given callback once the send queue is empty and no chunk is being sent. This does not guarantee that
+    /// everything was delivered: it also happens after a chunk was abandoned because a slice failed to send.
     /// </summary>
     /// <param name="callback">The callback to invoke.</param>
     public void FinishSendingData(Action callback) {
@@ -395,7 +400,7 @@ internal sealed class ChunkSender : IDisposable {
     public void ProcessReceivedData(SliceAckData sliceAckData) {
         lock (_stateLock) {
             // Ignore acks while idle, and acks for another chunk
-            if (!_isSending || _acked == null ||
+            if (_isDisposed || !_isSending || _acked == null ||
                 _chunkId != sliceAckData.ChunkId || _numSlices != sliceAckData.NumSlices) {
                 return;
             }
@@ -476,7 +481,7 @@ internal sealed class ChunkSender : IDisposable {
 
                 AdvanceToNextChunk();
             }
-        } catch (OperationCanceledException) {
+        } catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) {
             // Stopping, nothing to report
         } catch (Exception ex) {
             Logger.Error($"Fatal error in SSMP Chunk Sender background thread: {ex.Message}\n{ex.StackTrace}");
@@ -547,7 +552,7 @@ internal sealed class ChunkSender : IDisposable {
             // never sees the sender as idle in between
             _queuedPacketsCount--;
             if (isValid) {
-                BeginChunk(chunkData!);
+                isValid = TryBeginChunk(chunkData!);
             }
         }
 
@@ -583,6 +588,25 @@ internal sealed class ChunkSender : IDisposable {
                 return false;
             default:
                 return true;
+        }
+    }
+
+    /// <summary>
+    /// Start the given chunk, cleaning up and logging if that fails so the sender thread can go on with the next
+    /// chunk. Must be called while holding <see cref="_stateLock"/>.
+    /// </summary>
+    /// <param name="chunkData">The raw bytes of the chunk.</param>
+    /// <returns>True if the chunk was started; false if starting it failed.</returns>
+    private bool TryBeginChunk(byte[] chunkData) {
+        try {
+            BeginChunk(chunkData);
+            return true;
+        } catch (Exception ex) {
+            Logger.Error($"Error preparing chunk for sending: {ex.Message}");
+            ReleaseArrays();
+            _currentChunkData = null;
+            _isSending = false;
+            return false;
         }
     }
 
@@ -640,7 +664,7 @@ internal sealed class ChunkSender : IDisposable {
                 case SliceStep.Done:
                     return;
                 case SliceStep.Send:
-                    if (!TrySendNextSlice()) return;
+                    if (!TrySendNextSlice(cancellationToken)) return;
                     break;
                 case SliceStep.Wait:
                     if (!WaitForSliceUpdate(waitMillis, cancellationToken)) return;
@@ -655,13 +679,14 @@ internal sealed class ChunkSender : IDisposable {
     /// Send the slice at <see cref="_currentSliceId"/>. A slice that fails to send abandons the chunk, so one bad
     /// slice cannot keep the sender retrying forever.
     /// </summary>
+    /// <param name="cancellationToken">The token of the sender thread, to tell stopping apart from errors.</param>
     /// <returns>True if the slice was sent; false if the chunk should be abandoned.</returns>
-    private bool TrySendNextSlice() {
+    private bool TrySendNextSlice(CancellationToken cancellationToken) {
         try {
             SendNextSlice();
             return true;
-        } catch (OperationCanceledException) {
-            // Only expected while stopping, which ends the send loop anyway
+        } catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested) {
+            // Stopping, which ends the send loop anyway
             return false;
         } catch (Exception ex) {
             Logger.Error($"Failed to send chunk slice, abandoning chunk: {ex}");
@@ -702,8 +727,7 @@ internal sealed class ChunkSender : IDisposable {
     /// Send the slice at <see cref="_currentSliceId"/> to the update manager.
     /// </summary>
     private void SendNextSlice() {
-        var slice = TakeSliceToSend();
-        if (slice == null) return;
+        if (TakeSliceToSend() is not { } slice) return;
 
         _setSliceData.Invoke(slice.ChunkId, slice.SliceId, slice.NumSlices, slice.Data);
     }
@@ -850,7 +874,7 @@ internal sealed class ChunkSender : IDisposable {
 /// <param name="SliceId">The ID of the slice within the chunk.</param>
 /// <param name="NumSlices">The number of slices in the chunk.</param>
 /// <param name="Data">The raw bytes of the slice.</param>
-internal sealed record OutgoingSlice(byte ChunkId, ushort SliceId, ushort NumSlices, byte[] Data);
+internal readonly record struct OutgoingSlice(byte ChunkId, ushort SliceId, ushort NumSlices, byte[] Data);
 
 /// <summary>
 /// What the send loop of <see cref="ChunkSender"/> should do next for the chunk it is sending.
