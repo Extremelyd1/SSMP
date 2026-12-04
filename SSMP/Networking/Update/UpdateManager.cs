@@ -25,12 +25,6 @@ internal abstract partial class UpdateManager<TOutgoing, TPacketId>
     /// </summary>
     private const int ConnectionTimeout = 5000;
 
-    /// <summary>
-    /// The maximum time in milliseconds that <see cref="StopUpdates"/> waits for the send thread to flush the final
-    /// packet and exit.
-    /// </summary>
-    private const int StopJoinTimeoutMillis = 1000;
-
     #endregion
 
     #region Fields
@@ -155,8 +149,10 @@ internal abstract partial class UpdateManager<TOutgoing, TPacketId>
     public void StartUpdates() {
         _lastReceiveTime = DateTime.UtcNow;
 
-        _cancellationTokenSource = new CancellationTokenSource();
-        _sendThread = new Thread(SendLoop) {
+        // The thread gets its own token, so it never reads a source that a later start replaced
+        var cancellationTokenSource = new CancellationTokenSource();
+        _cancellationTokenSource = cancellationTokenSource;
+        _sendThread = new Thread(() => SendLoop(cancellationTokenSource.Token)) {
             IsBackground = true,
             Name = "SSMP Send Loop",
             Priority = ThreadPriority.Normal
@@ -175,15 +171,17 @@ internal abstract partial class UpdateManager<TOutgoing, TPacketId>
         }
 
         Logger.Debug("Stopping UDP updates, sending last packet");
+        var sendThread = _sendThread;
         _cancellationTokenSource?.Cancel();
 
-        if (Thread.CurrentThread == _sendThread) {
+        if (Thread.CurrentThread == sendThread) {
             // Already on the send thread (e.g. from the timeout event), so flush here, before the caller tears down
             // the transport
             FlushFinalPacket();
-        } else if (_sendThread != null && !_sendThread.Join(StopJoinTimeoutMillis)) {
-            // The send thread flushes the final packet as it exits, so the caller never writes to the transport itself
-            Logger.Warn("Send thread did not flush the final packet in time, continuing without it");
+        } else {
+            // The send thread flushes the final packet as it exits. Waited for without a limit, because this update
+            // manager is reused for the next connection, which a thread that is still running would interfere with
+            sendThread?.Join();
         }
 
         _sendThread = null;
@@ -201,6 +199,7 @@ internal abstract partial class UpdateManager<TOutgoing, TPacketId>
             _sequenceTracker.Reset();
             _localSequence = 0;
             CurrentUpdatePacket = new TOutgoing();
+            CurrentSendRate = CongestionManager<TOutgoing, TPacketId>.HighSendRate;
             ClearPendingData();
 
             RecreateManagers();
@@ -208,8 +207,8 @@ internal abstract partial class UpdateManager<TOutgoing, TPacketId>
     }
 
     /// <summary>
-    /// Reset the RTT tracker and replace the reliability and congestion managers with fresh ones, restoring the high
-    /// send rate. Must be called while holding <see cref="Lock"/>.
+    /// Reset the RTT tracker and replace the reliability and congestion managers with fresh ones. Must be called while
+    /// holding <see cref="Lock"/>.
     /// </summary>
     private void RecreateManagers() {
         if (_rttTracker == null) return;
@@ -222,7 +221,6 @@ internal abstract partial class UpdateManager<TOutgoing, TPacketId>
 
         if (_requiresSequencing) {
             _congestionManager = new CongestionManager<TOutgoing, TPacketId>(this, _rttTracker);
-            CurrentSendRate = CongestionManager<TOutgoing, TPacketId>.HighSendRate;
         }
     }
 
@@ -234,16 +232,11 @@ internal abstract partial class UpdateManager<TOutgoing, TPacketId>
     /// Precision loop running on a dedicated thread to send updates at regular intervals.
     /// Uses ManualResetEventSlim for efficient waiting with cancellation support.
     /// </summary>
-    private void SendLoop() {
+    /// <param name="token">The token that stops this run of the send loop.</param>
+    private void SendLoop(CancellationToken token) {
         var stopwatch = Stopwatch.StartNew();
         var nextSendTime = stopwatch.ElapsedMilliseconds;
         using var waitHandle = new ManualResetEventSlim(false);
-        var cts = _cancellationTokenSource;
-        if (cts == null) {
-            return;
-        }
-
-        var token = cts.Token;
 
         while (!token.IsCancellationRequested) {
             try {
@@ -253,11 +246,14 @@ internal abstract partial class UpdateManager<TOutgoing, TPacketId>
 
                 if (HasTimedOut()) {
                     TimeoutEvent?.Invoke();
-                    // We don't break immediately, we might want to let the user decide via the event (e.g. disconnect)
-                    // usually the event handler will call Disconnect() which stops updates.
-                    // However, we must stop checking to avoid spamming the event in this loop.
-                    // A StopUpdates from the event already flushed the final packet on this thread.
-                    return;
+
+                    // Stop sending and checking, so the event fires once. Its handler stops the updates, maybe later
+                    // from another thread, and the final packet is sent below once that happens
+                    if (!token.IsCancellationRequested) {
+                        token.WaitHandle.WaitOne();
+                    }
+
+                    break;
                 }
 
                 // Send Packet
@@ -273,8 +269,12 @@ internal abstract partial class UpdateManager<TOutgoing, TPacketId>
             }
         }
 
-        // The loop only ends here when StopUpdates cancelled it from another thread
-        FlushFinalPacket();
+        // A StopUpdates from another thread waits for this thread before it lets go of it, so this is still the send
+        // thread. After a StopUpdates on this thread, which already sent the final packet, it is not, and the update
+        // manager may already belong to the next connection
+        if (Volatile.Read(ref _sendThread) == Thread.CurrentThread) {
+            FlushFinalPacket();
+        }
     }
 
     /// <summary>
