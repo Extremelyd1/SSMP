@@ -55,7 +55,8 @@ internal class ReliabilityManager<TOutgoing, TPacketId>(
                 continue;
             }
 
-            rttTracker.StopTracking(key);
+            // Still tracked for RTT: if the ACK arrives late after all, it is the sample that raises the RTT and
+            // with it the loss timeout. Without it, a ping above the minimum timeout freezes the RTT estimate
             if (tracked.Packet.ContainsReliableData) {
                 updateManager.ResendReliableData(tracked.Packet);
             }

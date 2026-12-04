@@ -66,26 +66,51 @@ internal sealed class RttTracker {
     }
 
     /// <summary>
-    /// Maximum number of packets to track before starting cleanup.
-    /// Cleanup removes the oldest expected sequence on each send.
+    /// Maximum number of packets to track. Above it, the oldest tracked packet is removed on each send.
     /// </summary>
     private const int MaxTrackedPackets = 128;
+
+    /// <summary>
+    /// How long a packet stays tracked without an ACK, in milliseconds. Twice the longest loss timeout, so a late ACK
+    /// of a packet that was counted as lost still becomes an RTT sample, while packets that were really lost go away.
+    /// </summary>
+    private const int MaxTrackedAgeMillis = 2 * MaxRttThreshold;
 
     /// <summary>
     /// Begins tracking round-trip time for a packet with the given sequence number.
     /// </summary>
     /// <param name="sequence">The packet sequence number to track.</param>
     public void OnSendPacket(ushort sequence) {
-        _trackedPackets[sequence] = Stopwatch.GetTimestamp();
+        var now = Stopwatch.GetTimestamp();
+        _trackedPackets[sequence] = now;
 
-        // Remove an arbitrary tracked sequence if the dictionary is getting too large.
-        // This runs once per send and removes at most one entry, preventing unbounded growth
-        // while keeping the amount of cleanup work per send bounded.
-        if (_trackedPackets.Count > MaxTrackedPackets) {
-            foreach (var key in _trackedPackets.Keys) {
-                _trackedPackets.TryRemove(key, out _);
-                break;
+        RemoveStalePackets(now);
+    }
+
+    /// <summary>
+    /// Remove the tracked packets that are older than <see cref="MaxTrackedAgeMillis"/>, since their ACK is not coming
+    /// anymore. If more than <see cref="MaxTrackedPackets"/> remain, the oldest one is removed as well.
+    /// </summary>
+    /// <param name="now">The current timestamp from <see cref="Stopwatch.GetTimestamp"/>.</param>
+    private void RemoveStalePackets(long now) {
+        var maxAgeTicks = MaxTrackedAgeMillis * Stopwatch.Frequency / 1000;
+        ushort? oldestSequence = null;
+        var oldestTimestamp = long.MaxValue;
+
+        foreach (var (sequence, timestamp) in _trackedPackets) {
+            if (now - timestamp > maxAgeTicks) {
+                _trackedPackets.TryRemove(sequence, out _);
+                continue;
             }
+
+            if (timestamp < oldestTimestamp) {
+                oldestTimestamp = timestamp;
+                oldestSequence = sequence;
+            }
+        }
+
+        if (_trackedPackets.Count > MaxTrackedPackets && oldestSequence.HasValue) {
+            _trackedPackets.TryRemove(oldestSequence.Value, out _);
         }
     }
 

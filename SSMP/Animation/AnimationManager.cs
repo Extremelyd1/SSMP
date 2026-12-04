@@ -1076,6 +1076,12 @@ internal class AnimationManager {
 
         Logger.Debug("Client has died, sending PlayerDeath data");
         _netClient.UpdateManager.UpdatePlayerAnimation(AnimationClip.Death, 0, [(byte) (frostDeath ? 1 : 0)]);
+
+        // The animation only shows the death to others, the server also needs to know for Steel Soul and scene
+        // hosting. A non-lethal death does not end a Steel Soul run, so it must not wipe the save
+        if (!nonLethal) {
+            _netClient.UpdateManager.SetDeath();
+        }
     }
 
     /// <summary>
