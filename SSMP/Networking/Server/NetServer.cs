@@ -3,6 +3,7 @@ using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Net;
+using System.Runtime.CompilerServices;
 using System.Threading;
 using SSMP.Api.Server;
 using SSMP.Api.Server.Networking;
@@ -43,6 +44,20 @@ internal class NetServer : INetServer {
     /// Reverse lookup from transport client to net server client, kept in sync with <see cref="_clientsById"/>.
     /// </summary>
     private readonly ConcurrentDictionary<IEncryptedTransportClient, NetServerClient> _clientsByTransport;
+
+    /// <summary>
+    /// Lock that is held while a client is added to or removed from <see cref="_clientsById"/> and
+    /// <see cref="_clientsByTransport"/>, so the two always change together.
+    /// </summary>
+    private readonly object _clientsLock = new();
+
+    /// <summary>
+    /// Transport clients mapped to their removed client, so data they sent that is still queued cannot create a new
+    /// client. Compared by object identity, which relies on the transports creating a new transport client for every
+    /// new connection; a reused one would be ignored. Weak, so entries disappear together with their transport client.
+    /// Written under <see cref="_clientsLock"/>.
+    /// </summary>
+    private readonly ConditionalWeakTable<IEncryptedTransportClient, NetServerClient> _retiredTransportClients = new();
 
     /// <summary>
     /// Dictionary for throttling clients by their endpoint.
@@ -131,7 +146,28 @@ internal class NetServer : INetServer {
         // Subscribe before starting, so a client that connects right away is not missed
         _transportServer = transportServer;
         _transportServer.ClientConnectedEvent += OnClientConnected;
-        _transportServer.Start(port);
+
+        try {
+            _transportServer.Start(port);
+        } catch {
+            RollBackStart();
+            throw;
+        }
+    }
+
+    /// <summary>
+    /// Undo the parts of <see cref="Start"/> that ran before the transport server failed to start.
+    /// </summary>
+    private void RollBackStart() {
+        IsStarted = false;
+
+        if (_transportServer != null) {
+            _transportServer.ClientConnectedEvent -= OnClientConnected;
+            _transportServer = null;
+        }
+
+        StopProcessingThread();
+        _packetManager.DeregisterServerConnectionPacketHandler(ServerConnectionPacketId.ClientInfo);
     }
 
     /// <summary>
@@ -207,7 +243,7 @@ internal class NetServer : INetServer {
     /// Find the client of the given transport client, or create one for a new client that wants to connect.
     /// </summary>
     /// <param name="transportClient">The transport client that sent data.</param>
-    /// <returns>The client, or null if the transport client is still throttled.</returns>
+    /// <returns>The client, or null if the transport client was removed or is still throttled.</returns>
     private NetServerClient? GetOrCreateClient(IEncryptedTransportClient transportClient) {
         if (_clientsByTransport.TryGetValue(transportClient, out var client)) {
             return client;
@@ -216,8 +252,6 @@ internal class NetServer : INetServer {
         if (IsThrottled(transportClient)) {
             return null;
         }
-
-        Logger.Info($"Received packet from unknown client: {transportClient.ToDisplayString()}, creating new client");
 
         // We didn't find a client with the given identifier, so we assume it is a new client that wants to connect
         return CreateNewClient(transportClient);
@@ -262,17 +296,33 @@ internal class NetServer : INetServer {
     /// Create a new client and start sending UDP updates and registering the timeout event.
     /// </summary>
     /// <param name="transportClient">The transport client to create the client from.</param>
-    /// <returns>A new net server client instance.</returns>
-    private NetServerClient CreateNewClient(IEncryptedTransportClient transportClient) {
-        var netServerClient = new NetServerClient(transportClient, _packetManager);
+    /// <returns>A new net server client instance, or null if the transport client was removed before or the ID is
+    /// still taken.</returns>
+    private NetServerClient? CreateNewClient(IEncryptedTransportClient transportClient) {
+        NetServerClient netServerClient;
 
-        StartClient(netServerClient);
+        // Added before it starts, so its timeouts always find it to remove it
+        lock (_clientsLock) {
+            // Checked under the lock, because removing a client retires its transport client under the same lock
+            if (_retiredTransportClients.TryGetValue(transportClient, out _)) {
+                Logger.Debug($"Received data from removed client: {transportClient.ToDisplayString()}, ignoring");
+                return null;
+            }
 
-        // Only add to _clientsById dictionary
-        if (_clientsById.TryAdd(netServerClient.Id, netServerClient)) {
+            Logger.Info(
+                $"Received packet from unknown client: {transportClient.ToDisplayString()}, creating new client"
+            );
+
+            netServerClient = new NetServerClient(transportClient, _packetManager);
+            if (!_clientsById.TryAdd(netServerClient.Id, netServerClient)) {
+                Logger.Error($"Client ID {netServerClient.Id} is still taken, ignoring new client");
+                return null;
+            }
+
             _clientsByTransport[transportClient] = netServerClient;
         }
 
+        StartClient(netServerClient);
         return netServerClient;
     }
 
@@ -314,16 +364,36 @@ internal class NetServer : INetServer {
     /// <param name="client">The client to remove.</param>
     /// <returns>True if this call removed the client; false if it was already removed.</returns>
     private bool RemoveClient(NetServerClient client) {
-        if (!((ICollection<KeyValuePair<ushort, NetServerClient>>) _clientsById).Remove(
-                new KeyValuePair<ushort, NetServerClient>(client.Id, client)
-            )) {
-            return false;
+        lock (_clientsLock) {
+            // The ID may already belong to a newer client, which is left alone
+            if (!_clientsById.TryGetValue(client.Id, out var current) || current != client) {
+                return false;
+            }
+
+            _clientsById.TryRemove(client.Id, out _);
+            _clientsByTransport.TryRemove(client.TransportClient, out _);
+            _retiredTransportClients.AddOrUpdate(client.TransportClient, client);
         }
 
-        _clientsByTransport.TryRemove(client.TransportClient, out _);
-        client.Dispose();
-        _transportServer?.DisconnectClient(client.TransportClient);
+        // Each step on its own, so a failing dispose does not leave the transport client connected
+        TryCleanup(client.Dispose, $"disposing client {client.Id}");
+        TryCleanup(
+            () => _transportServer?.DisconnectClient(client.TransportClient), $"disconnecting client {client.Id}"
+        );
         return true;
+    }
+
+    /// <summary>
+    /// Run a cleanup step, logging instead of throwing if it fails so the remaining steps still run.
+    /// </summary>
+    /// <param name="step">The cleanup step.</param>
+    /// <param name="description">What the step does, for logging.</param>
+    private static void TryCleanup(Action step, string description) {
+        try {
+            step();
+        } catch (Exception e) {
+            Logger.Error($"Error in NetServer while {description}: {e}");
+        }
     }
 
     /// <summary>
@@ -457,7 +527,10 @@ internal class NetServer : INetServer {
             // The rejection message has now been enqueued (by ProcessClientInfo -> SendServerInfo)
             // Wait for it to finish sending, then disconnect and throttle
             client.ConnectionManager.FinishConnection(() => {
-                    OnClientDisconnect(clientId);
+                    // By the client itself, so a newer client that reused the ID is left alone
+                    if (!RemoveClient(client)) return;
+
+                    Logger.Info($"Client {client.Id} disconnected");
                     Throttle(client.TransportClient);
                 }
             );
@@ -523,11 +596,13 @@ internal class NetServer : INetServer {
     /// </summary>
     private void DisposeAllClients() {
         foreach (var client in _clientsById.Values) {
-            client.Dispose();
+            TryCleanup(client.Dispose, $"disposing client {client.Id}");
         }
 
-        _clientsById.Clear();
-        _clientsByTransport.Clear();
+        lock (_clientsLock) {
+            _clientsById.Clear();
+            _clientsByTransport.Clear();
+        }
     }
 
     /// <summary>
