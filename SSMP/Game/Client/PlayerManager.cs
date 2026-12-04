@@ -79,7 +79,7 @@ internal class PlayerManager : IPlayerManager {
     /// <summary>
     /// The collection of active players spawned from and not in the player pool.
     /// </summary>
-    private readonly Dictionary<ushort, GameObject> _activePlayers;
+    private readonly Dictionary<ushort, PredictiveInterpolation> _activePlayers;
 
     /// <inheritdoc/>
     public Team LocalPlayerTeam { get; private set; } = Team.None;
@@ -107,7 +107,7 @@ internal class PlayerManager : IPlayerManager {
         _playerData = playerData;
 
         _inactivePlayers = new Queue<GameObject>();
-        _activePlayers = new Dictionary<ushort, GameObject>();
+        _activePlayers = new Dictionary<ushort, PredictiveInterpolation>();
     }
 
     /// <summary>
@@ -115,25 +115,6 @@ internal class PlayerManager : IPlayerManager {
     /// </summary>
     public void Initialize() {
         _skinManager.Initialize();
-    }
-
-    /// <summary>
-    /// Updates interpolation for all active players.
-    /// Also feeds the current network RTT (round-trip time) into each player's
-    /// interpolation so it can adapt smoothing/prediction to the actual ping.
-    /// </summary>
-    /// <param name="dt">The delta time for this frame.</param>
-    /// <param name="currentRttMs">The current average round-trip time in milliseconds.</param>
-    public void UpdateInterpolations(float dt, float currentRttMs) {
-        foreach (var container in _activePlayers.Values) {
-            // Cache component reference if accessed frequently
-            if (container.TryGetComponent<PredictiveInterpolation>(out var interpolation)) {
-                // Tell the interpolator what the current ping is, so it can pick
-                // a smoothing tier (LAN / Excellent / Good / Fair / Poor).
-                interpolation.AdaptToRTT(currentRttMs);
-                interpolation.ManualUpdate(dt);
-            }
-        }
     }
 
     /// <summary>
@@ -167,14 +148,13 @@ internal class PlayerManager : IPlayerManager {
     /// Called every Unity update for updating interpolations of players.
     /// </summary>
     private void OnUpdate() {
-        foreach (var container in _activePlayers.Values) {
-            // Cache component reference if accessed frequently
-            if (container.TryGetComponent<PredictiveInterpolation>(out var interpolation)) {
-                // Tell the interpolator what the current ping is, so it can pick
-                // a smoothing tier (LAN / Excellent / Good / Fair / Poor).
-                interpolation.AdaptToRTT(_netClient.UpdateManager.AverageRtt);
-                interpolation.ManualUpdate(Time.deltaTime);
-            }
+        // Snapshot arrival times are unscaled, so prediction must advance in unscaled time as well
+        // to keep players moving during hit-stop and slow-motion.
+        PredictiveInterpolation.AdaptToRTT(_netClient.UpdateManager.AverageRtt);
+
+        var dt = Time.unscaledDeltaTime;
+        foreach (var interpolation in _activePlayers.Values) {
+            interpolation.ManualUpdate(dt);
         }
     }
 
@@ -281,7 +261,6 @@ internal class PlayerManager : IPlayerManager {
     /// <param name="position">The new position of the player.</param>
     public void UpdatePosition(ushort id, Math_Vector2 position) {
         if (!_playerData.TryGetValue(id, out var playerData) || !playerData.IsInLocalScene) {
-            // Logger.Info($"Tried to update position for ID {id} while player data did not exists");
             return;
         }
 
@@ -301,7 +280,6 @@ internal class PlayerManager : IPlayerManager {
     /// false indicating an X scale of -1.</param>
     public void UpdateScale(ushort id, bool scale) {
         if (!_playerData.TryGetValue(id, out var playerData) || !playerData.IsInLocalScene) {
-            // Logger.Info($"Tried to update scale for ID {id} while player data did not exist");
             return;
         }
 
@@ -399,9 +377,11 @@ internal class PlayerManager : IPlayerManager {
         playerData.PlayerContainer = null;
 
         // Find the player container in the active containers if it exists
-        if (!_activePlayers.TryGetValue(playerData.Id, out var container)) {
+        if (!_activePlayers.TryGetValue(playerData.Id, out var interpolation)) {
             return;
         }
+
+        var container = interpolation.gameObject;
 
         container.SetActive(false);
         container.name = PlayerContainerName;
@@ -482,7 +462,7 @@ internal class PlayerManager : IPlayerManager {
 
         playerContainer.name = $"{PlayerContainerName} {playerData.Id}";
 
-        _activePlayers[playerData.Id] = playerContainer;
+        _activePlayers[playerData.Id] = playerContainer.GetComponent<PredictiveInterpolation>();
 
         playerContainer.transform.SetPosition2D(position.X, position.Y);
 

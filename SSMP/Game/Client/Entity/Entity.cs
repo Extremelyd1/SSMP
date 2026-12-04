@@ -139,6 +139,22 @@ internal class Entity {
     private Vector3 _lastPosition;
 
     /// <summary>
+    /// Seconds after the last position change before the position is sent once more, so it lands in a later packet
+    /// than the last move. Slightly longer than one send interval.
+    /// </summary>
+    private const float StopPositionDelay = 0.02f;
+
+    /// <summary>
+    /// The unscaled time at which the position of the entity last changed.
+    /// </summary>
+    private float _lastPositionChangeTime;
+
+    /// <summary>
+    /// Whether the position was sent once more after the entity stopped moving.
+    /// </summary>
+    private bool _stopPositionSent = true;
+
+    /// <summary>
     /// The last scale of the entity.
     /// </summary>
     private Vector3 _lastScale;
@@ -158,6 +174,11 @@ internal class Entity {
     /// Used to check whether state/variables change and to update the server accordingly.
     /// </summary>
     private readonly List<FsmSnapshot> _fsmSnapshots;
+
+    /// <summary>
+    /// Interpolation component on the client object that smooths received position updates.
+    /// </summary>
+    private readonly PredictiveInterpolation _interpolation;
 
     public Entity(
         NetClient netClient,
@@ -205,12 +226,8 @@ internal class Entity {
 
         _lastIsActive = _hasParent ? Object.Host.activeSelf : Object.Host.activeInHierarchy;
 
-        //Logger.Info(
-        //    $"Entity '{Object.Host.name}' was original active: {_originalIsActive}, last active: {_lastIsActive}"
-        //);
-
         // Add a position interpolation component to the enemy so we can smooth out position updates
-        Object.Client.AddComponent<PredictiveInterpolation>();
+        _interpolation = Object.Client.AddComponent<PredictiveInterpolation>();
 
         // Register an update event to send position updates and check for certain value changes
         MonoBehaviourUtil.Instance.OnUpdateEvent += OnUpdate;
@@ -231,7 +248,6 @@ internal class Entity {
                 _animationClipNameIds.Add(animationClip.name, (byte) index++);
 
                 if (index > byte.MaxValue) {
-                    //Logger.Error($"Too many animation clips to fit in a byte for entity: {Object.Client.name}");
                     break;
                 }
             }
@@ -330,7 +346,6 @@ internal class Entity {
     private void DestroyManagedChildren(GameObject root) {
         foreach (var child in root.GetChildren()) {
             if (EntityRegistry.TryGetEntry(child, out _ /*var entry*/)) {
-                //Logger.Debug($"Found managed child: {child.name}, {entry.Type}, destroying it");
                 UnityEngine.Object.Destroy(child);
             } else {
                 DestroyManagedChildren(child);
@@ -343,7 +358,6 @@ internal class Entity {
     /// </summary>
     /// <param name="fsm">The Playmaker FSM to process.</param>
     private void ProcessHostFsm(PlayMakerFSM fsm) {
-        //Logger.Info($"Processing host FSM: {fsm.Fsm.Name}");
 
         EntityInitializer.CheckPreProcessFsm(fsm);
 
@@ -362,9 +376,6 @@ internal class Entity {
                 }
 
                 if (action.Fsm == null) {
-                    //Logger.Error(
-                    //    $"FSM in action for state ({i}, {state.Name}), action ({j}, {action.GetType()}) is null"
-                    //);
                     continue;
                 }
 
@@ -374,9 +385,6 @@ internal class Entity {
                     StateIndex = i,
                     ActionIndex = j
                 };
-                //Logger.Info(
-                //    $"Created hooked action: {action.GetType()}, {_fsms.Host.IndexOf(fsm)}, {stateName}, {j}"
-                //);
 
                 if (_hookedTypes.Add(action.GetType())) {
                     FsmActionHooks.RegisterFsmStateActionType(action.GetType(), OnActionEntered);
@@ -402,7 +410,6 @@ internal class Entity {
     /// </summary>
     /// <param name="fsm">The Playmaker FSM to process.</param>
     private void ProcessClientFsm(PlayMakerFSM fsm) {
-        //Logger.Info($"Processing client FSM: {fsm.Fsm.Name}");
         EntityInitializer.InitializeFsm(fsm);
         fsm.enabled = false;
     }
@@ -463,7 +470,6 @@ internal class Entity {
         var hostCollider = Object.Host.GetComponent<Collider2D>();
         var clientCollider = Object.Client.GetComponent<Collider2D>();
         if (hostCollider != null && clientCollider != null) {
-            //Logger.Info($"Adding collider component to entity: {Object.Host.name}");
 
             var collider = new HostClientPair<Collider2D> {
                 Host = hostCollider,
@@ -483,7 +489,6 @@ internal class Entity {
         var hostDamageHeroes = Object.Host.GetComponentsInChildren<DamageHero>(true);
         var clientDamageHeroes = Object.Client.GetComponentsInChildren<DamageHero>(true);
         if (hostDamageHeroes.Length > 0 && clientDamageHeroes.Length > 0) {
-            //Logger.Info($"Adding DamageHero component to entity: {Object.Host.name}");
 
             _components[EntityComponentType.DamageHero] = new DamageHeroComponent(
                 _netClient,
@@ -499,7 +504,6 @@ internal class Entity {
         var hostMeshRenderer = Object.Host.GetComponent<MeshRenderer>();
         var clientMeshRenderer = Object.Client.GetComponent<MeshRenderer>();
         if (hostMeshRenderer != null && clientMeshRenderer != null) {
-            //Logger.Info($"Adding MeshRenderer component to entity: {Object.Host.name}");
 
             var meshRenderer = new HostClientPair<MeshRenderer> {
                 Host = hostMeshRenderer,
@@ -521,16 +525,11 @@ internal class Entity {
         // Instantiate all types defined in the entity registry, which are passed to the constructor
         foreach (var type in types) {
             var component = ComponentFactory.InstantiateByType(type, _netClient, Id, Object);
-            if (component == null) {
-                //Logger.Debug($"Could not instantiate component for type: {type}");
-            } else {
+            if (component != null) {
                 _components[type] = component;
             }
-
-            //addedComponentsString += $" {type}";
         }
 
-        //Logger.Debug(addedComponentsString);
     }
 
     /// <summary>
@@ -596,10 +595,6 @@ internal class Entity {
         if (!_hookedActions.TryGetValue(self, out var hookedEntityAction)) {
             return;
         }
-        //
-        //Logger.Info(
-        //    $"Entity ({Id}, {Type}) hooked action: {self.Fsm.Name}, {self.State.Name}, {self.GetType()} ({hookedEntityAction.FsmIndex}, {hookedEntityAction.StateIndex}, {hookedEntityAction.ActionIndex})"
-        //);
 
         var networkData = new EntityNetworkData {
             Type = EntityComponentType.Fsm
@@ -628,11 +623,6 @@ internal class Entity {
             if (_lastIsActive) {
                 // If the host object was active, but now it null (or destroyed in Unity), we can send
                 // to the server that the entity can be regarded as inactive
-                //Logger.Info(
-                //    Object.Client == null
-                //        ? $"Entity ({Id}, {Type}) host and client object is null (or destroyed) and was active"
-                //        : $"Entity '{Object.Client.name}' host object is null (or destroyed) and was active"
-                //);
 
                 _lastIsActive = false;
 
@@ -650,21 +640,16 @@ internal class Entity {
         if (_isControlled) {
             if (hostObjectActive) {
                 if (!_isSceneHostDetermined) {
-                    //Logger.Info(
-                    //    $"Entity '{Object.Host.name}' host object became active, but scene host is not determined yet, re-disabling for now"
-                    //);
                     _originalIsActive = true;
-                } else {
-                    //Logger.Info($"Entity '{Object.Host.name}' host object became active, re-disabling");
                 }
 
                 Object.Host.SetActive(false);
             }
 
-            if (Object.Client != null &&
-                Object.Client.TryGetComponent<PredictiveInterpolation>(out var interpolation)) {
-                interpolation.AdaptToRTT(_netClient.UpdateManager.AverageRtt);
-                interpolation.ManualUpdate(Time.deltaTime);
+            // Unscaled, because snapshot arrival times are unscaled
+            if (_interpolation != null) {
+                PredictiveInterpolation.AdaptToRTT(_netClient.UpdateManager.AverageRtt);
+                _interpolation.ManualUpdate(Time.unscaledDeltaTime);
             }
 
             return;
@@ -681,6 +666,8 @@ internal class Entity {
             var newPosition = _hasParent ? transform.localPosition : transform.position;
             if (newPosition != _lastPosition) {
                 _lastPosition = newPosition;
+                _lastPositionChangeTime = Time.unscaledTime;
+                _stopPositionSent = false;
 
                 _netClient.UpdateManager.UpdateEntityPosition(
                     Id,
@@ -696,7 +683,10 @@ internal class Entity {
                     origin = true
                 };
 
-                if (newScale.x != _lastScale.x) {
+                // The scale flag format cannot express z without x and y, so send all axes whenever z changed
+                var zChanged = newScale.z != _lastScale.z;
+
+                if (zChanged || newScale.x != _lastScale.x) {
                     scaleData.x = true;
                     scaleData.xScale = newScale.x;
 
@@ -705,7 +695,7 @@ internal class Entity {
                     }
                 }
 
-                if (newScale.y != _lastScale.y) {
+                if (zChanged || newScale.y != _lastScale.y) {
                     scaleData.y = true;
                     scaleData.yScale = newScale.y;
 
@@ -714,7 +704,7 @@ internal class Entity {
                     }
                 }
 
-                if (newScale.z != _lastScale.z) {
+                if (zChanged) {
                     scaleData.z = true;
                     scaleData.zScale = newScale.z;
 
@@ -731,11 +721,20 @@ internal class Entity {
             transform.hasChanged = false;
         }
 
+        // Send the unchanged position once more after the entity stopped moving, so other clients see it stopped and
+        // stop predicting its movement right away
+        if (!_stopPositionSent && Time.unscaledTime - _lastPositionChangeTime >= StopPositionDelay) {
+            _stopPositionSent = true;
+
+            _netClient.UpdateManager.UpdateEntityPosition(
+                Id,
+                new Math_Vector2(_lastPosition.x, _lastPosition.y)
+            );
+        }
+
         var newActive = _hasParent ? Object.Host.activeSelf : Object.Host.activeInHierarchy;
         if (newActive != _lastIsActive) {
             _lastIsActive = newActive;
-
-            //Logger.Info($"Entity '{Object.Host.name}' changed active: {newActive}");
 
             _netClient.UpdateManager.UpdateEntityIsActive(
                 Id,
@@ -899,11 +898,7 @@ internal class Entity {
         float overrideFps
     ) {
         if (self == _animator.Client) {
-            if (!_allowClientAnimation) {
-                //Logger.Info($"Entity '{Object.Client.name}' client animator tried playing animation");
-            } else {
-                // Logger.Info($"Entity '{_object.Client.name}' client animator was allowed to play animation");
-
+            if (_allowClientAnimation) {
                 orig(self, clip, clipStartTime, overrideFps);
 
                 _allowClientAnimation = false;
@@ -923,11 +918,9 @@ internal class Entity {
         }
 
         if (!_animationClipNameIds.TryGetValue(clip.name, out var animationId)) {
-            //Logger.Warn($"Entity '{Object.Client.name}' played unknown animation: {clip.name}");
             return;
         }
 
-        //Logger.Info($"Entity '{Object.Host.name}' sends animation: {clip.name}, {animationId}, {clip.wrapMode}");
         _netClient.UpdateManager.UpdateEntityAnimation(
             Id,
             animationId,
@@ -941,7 +934,6 @@ internal class Entity {
     /// </summary>
     private void ObjectPoolOnRecycleGameObject(Action<GameObject> orig, GameObject obj) {
         if (obj == Object.Client) {
-            //Logger.Debug($"Client object of entity: {Id}, {Type} tried to be recycled");
             return;
         }
 
@@ -968,10 +960,6 @@ internal class Entity {
             return;
         }
 
-        //Logger.Debug(
-        //    $"Entity '{Object.Host.name}' tried changing active of host object, while host is not determined yet, updating original active to: {self.activate.Value}"
-        //);
-
         // Update the original active value to whatever this action will set
         // Also, we do not let this action execute any further since we do not want it to modify our host object
         // before the scene host is determined
@@ -987,10 +975,6 @@ internal class Entity {
         // Also update the last active variable to account for this potential change
         // Otherwise we might trigger the update sending of activity twice
         _lastIsActive = _hasParent ? Object.Host.activeSelf : Object.Host.activeInHierarchy;
-
-        //Logger.Info(
-        //    $"Initializing entity '{Object.Host.name}' with active: {_originalIsActive}, sending active: {_lastIsActive}"
-        //);
 
         _netClient.UpdateManager.UpdateEntityIsActive(Id, _lastIsActive);
 
@@ -1027,7 +1011,6 @@ internal class Entity {
     /// Makes the entity a host entity if the client user became the scene host.
     /// </summary>
     public void MakeHost(uint sceneHostEpoch) {
-        //Logger.Info($"Making entity ({Id}, {Type}) a host entity");
 
         // If the client object is null, we don't have to care about doing anything for the host object anymore
         if (Object.Client == null) {
@@ -1042,17 +1025,14 @@ internal class Entity {
                 component.InitializeHost(sceneHostEpoch);
             }
 
-            //Logger.Debug("  Client object null, enabling host object and returning");
             return;
         }
 
         if (_hasParent) {
-            //Logger.Debug("  Entity has parent, only setting local transform");
 
             Object.Host.transform.localPosition = _lastPosition = Object.Client.transform.localPosition;
             Object.Host.transform.localScale = _lastScale = Object.Client.transform.localScale;
         } else {
-            //Logger.Debug("  Entity has no parent, calculating transform");
 
             var clientPos = Object.Client.transform.localPosition;
             var parentPos = Vector3.zero;
@@ -1095,8 +1075,6 @@ internal class Entity {
         for (var fsmIndex = 0; fsmIndex < _fsms.Host.Count; fsmIndex++) {
             var fsm = _fsms.Host[fsmIndex];
 
-            //Logger.Debug($"    Restoring variables for FSM: {fsm.Fsm.Name}");
-
             // Force initialize the host FSM, since it might have been disabled before initializing
             EntityInitializer.InitializeFsm(fsm);
 
@@ -1127,8 +1105,6 @@ internal class Entity {
             }
         }
 
-        //Logger.Debug("  Restoring FSM states from snapshots");
-
         var restartOnEnable = _fsms.Host.Select(fsm => fsm.Fsm.RestartOnEnable).ToArray();
         for (var fsmIndex = 0; fsmIndex < _fsms.Host.Count; fsmIndex++) {
             var fsm = _fsms.Host[fsmIndex];
@@ -1144,18 +1120,13 @@ internal class Entity {
 
             var state = fsm.GetStateOrNull(snapshot.CurrentState);
             if (state == null) {
-                //Logger.Debug($"  Not setting FSM state, because state '{snapshot.CurrentState}' was not found");
                 continue;
             }
-
-            //Logger.Debug($"  Setting FSM state: {snapshot.CurrentState}");
 
             var oldActions = state.Actions;
             var newActions = oldActions.Where(a =>
                 ActionRegistry.IsActionContinuous(a) || ActionRegistry.IsActionTransferSafeSetup(a)
             ).ToArray();
-
-            //Logger.Debug($"  Only using actions: {string.Join(", ", newActions.Select(a => a.GetType().ToString()))}");
 
             // Replace the actions, set the state and reset the actions again
             state.Actions = newActions;
@@ -1175,7 +1146,6 @@ internal class Entity {
         // For the Mantis Lord and City Elevator entity, this should never be disabled, since they are always kinematic.
         var rigidBody = Object.Host.GetComponent<Rigidbody2D>();
         if (rigidBody != null) {
-            //Logger.Debug("  Resetting isKinematic of Rigidbody to ensure physics work for host object");
             rigidBody.isKinematic = false;
         }
 
@@ -1190,8 +1160,6 @@ internal class Entity {
             if (currentClip != null) {
                 var clientAnimation = currentClip.name;
                 var wrapMode = currentClip.wrapMode;
-
-                //Logger.Debug($"  Animator and current clip present, updating animation: {clientAnimation}, {wrapMode}");
 
                 LateUpdateAnimation(_animator.Host, clientAnimation, wrapMode);
             }
@@ -1209,8 +1177,6 @@ internal class Entity {
                 fsm.Fsm.RestartOnEnable = restartOnEnable[fsmIndex];
             }
         }
-
-        //Logger.Debug($"  Set Active of host object to: {clientActive}, disabling client object");
 
         _lastIsActive = _hasParent ? Object.Host.activeSelf : Object.Host.activeInHierarchy;
 
@@ -1235,12 +1201,11 @@ internal class Entity {
             _hasParent ? Object.Host.transform.localPosition.z : Object.Host.transform.position.z
         );
 
-        var positionInterpolation = Object.Client.GetComponent<PredictiveInterpolation>();
-        if (positionInterpolation == null) {
+        if (_interpolation == null) {
             return;
         }
 
-        positionInterpolation.SetNewPosition(unityPos);
+        _interpolation.SetNewPosition(unityPos);
     }
 
     /// <summary>
@@ -1249,7 +1214,6 @@ internal class Entity {
     /// <param name="scale">The new scale data.</param>
     public void UpdateScale(EntityUpdate.ScaleData scale) {
         if (Object.Client == null) {
-            //Logger.Warn($"Cannot update scale for entity ({Id}, {Type}), client object is null");
             return;
         }
 
@@ -1313,16 +1277,12 @@ internal class Entity {
         bool alreadyInSceneUpdate
     ) {
         if (_animator.Client == null) {
-            //Logger.Warn($"Entity '{Object.Client.name}' received animation while client animator does not exist");
             return;
         }
 
         if (!_animationClipNameIds.TryGetValue(animationId, out var clipName)) {
-            //Logger.Warn($"Entity '{Object.Client.name}' received unknown animation ID: {animationId}");
             return;
         }
-
-        //Logger.Info($"Entity '{Object.Client.name}' received animation: {animationId}, {clipName}, {wrapMode}");
 
         // All paths lead to calling the Play method of the sprite animator that is hooked, so we allow the call
         // through the hook
@@ -1357,8 +1317,6 @@ internal class Entity {
 
         var clip = animator.GetClipByName(clipName);
 
-        //Logger.Debug($"Entity ({Id}, {Type}) LateUpdateAnimation: {clip.name}, {wrapMode}");
-
         switch (wrapMode) {
             case tk2dSpriteAnimationClip.WrapMode.LoopSection:
                 // The clip loops in a specific section in the frames, so we start playing
@@ -1371,8 +1329,6 @@ internal class Entity {
                 var clipLength = clip.frames.Length;
                 animator.PlayFromFrame(clipName, clipLength - 1);
 
-                // Logger.Info(
-                // $"  Played animation: {clipName}, {clipLength - 1} on {_animator.Client.name}, {_animator.Client.GetHashCode()}");
                 break;
             }
         }
@@ -1384,10 +1340,7 @@ internal class Entity {
     /// <param name="active">The new value for active.</param>
     public void UpdateIsActive(bool active) {
         if (Object.Client != null) {
-            //Logger.Info($"Entity '{Object.Client.name}' received active: {active}");
             Object.Client.SetActive(active);
-        } else {
-            //Logger.Warn($"Entity ({Id}, {Type}) could not update active, because client object is null");
         }
     }
 
@@ -1448,10 +1401,6 @@ internal class Entity {
 
                 var action = state.Actions[actionIndex];
 
-                //Logger.Info(
-                //    $"Received entity network data for FSM: {fsm.Fsm.Name}, {state.Name}, {actionIndex} ({action.GetType()})"
-                //);
-
                 EntityFsmActions.ApplyNetworkDataFromAction(data, action);
 
                 continue;
@@ -1470,7 +1419,6 @@ internal class Entity {
     public void UpdateHostFsmData(Dictionary<byte, EntityHostFsmData> hostFsmData) {
         foreach (var (fsmIndex, data) in hostFsmData) {
             if (_fsms.Host.Count <= fsmIndex) {
-                //Logger.Warn($"Tried to update host FSM data for unknown FSM index: {fsmIndex}");
                 continue;
             }
 
@@ -1483,9 +1431,7 @@ internal class Entity {
 
             if (data.Types.Contains(EntityHostFsmData.Type.State)) {
                 var states = hostFsm.FsmStates;
-                if (states.Length <= data.CurrentState) {
-                    //Logger.Warn($"Tried to update host FSM state for unknown state index: {data.CurrentState}");
-                } else {
+                if (data.CurrentState < states.Length) {
                     var stateName = states[data.CurrentState].Name;
 
                     snapshot.CurrentState = stateName;

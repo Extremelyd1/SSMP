@@ -143,6 +143,11 @@ internal class ClientManager : IClientManager {
     private Vector3 _lastPosition;
 
     /// <summary>
+    /// Whether the position was sent once more after the local player stopped moving.
+    /// </summary>
+    private bool _stopPositionSent = true;
+
+    /// <summary>
     /// Stopwatch to keep track of the last time that the position of the local player object was updated.
     /// Used to throttle position updates to 60 Hz maximum to avoid having to update the packet every frame.
     /// </summary>
@@ -1255,6 +1260,13 @@ internal class ClientManager : IClientManager {
                 _lastPosition = newPosition;
                 // Restart the stopwatch
                 _lastPositionStopwatch.Restart();
+                _stopPositionSent = false;
+
+                _netClient.UpdateManager.UpdatePlayerPosition(new Vector2(newPosition.x, newPosition.y));
+            } else if (!_stopPositionSent) {
+                // Send the unchanged position once more, a send interval after the last move so it lands in a later
+                // packet. Other clients then see the player stopped and stop predicting its movement right away
+                _stopPositionSent = true;
 
                 _netClient.UpdateManager.UpdatePlayerPosition(new Vector2(newPosition.x, newPosition.y));
             }
