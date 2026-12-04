@@ -1,11 +1,18 @@
+using System.Collections.Generic;
+using SSMP.Logging;
+using SSMP.Networking.Chunk;
 using SSMP.Networking.Packet;
+using SSMP.Networking.Packet.Data;
 
 namespace SSMP.Networking;
 
 /// <summary>
 /// Abstract base class that manages handling the initial connection to a server.
 /// </summary>
-internal abstract class ConnectionManager(PacketManager packetManager) {
+internal abstract class ConnectionManager(
+    PacketManager packetManager,
+    ChunkSender chunkSender
+) {
     /// <summary>
     /// The number of ack numbers from previous packets to store in the packet. 
     /// </summary>
@@ -41,6 +48,36 @@ internal abstract class ConnectionManager(PacketManager packetManager) {
     /// The packet manager instance to register handlers for slice and slice ack data.
     /// </summary>
     protected readonly PacketManager PacketManager = packetManager;
+
+    /// <summary>
+    /// The chunk sender used to send connection-phase chunks.
+    /// </summary>
+    protected readonly ChunkSender ChunkSender = chunkSender;
+
+    /// <summary>
+    /// Whether chunked addon payloads are allowed to be dispatched yet.
+    /// </summary>
+    public bool AllowAddonChunks { get; set; }
+
+    /// <summary>
+    /// Deserialize the payload of a chunked addon packet with the packet info of its addon.
+    /// </summary>
+    /// <param name="addonPacketInfoDict">The registered addon packet info for the receiving side.</param>
+    /// <param name="chunkAddonData">The chunk addon data from the connection packet.</param>
+    /// <returns>The deserialized addon packet data, or null if the addon is unknown.</returns>
+    protected static IPacketData? ReadAddonChunk(
+        Dictionary<byte, AddonPacketInfo> addonPacketInfoDict,
+        ChunkAddonData chunkAddonData
+    ) {
+        if (!addonPacketInfoDict.TryGetValue(chunkAddonData.AddonId, out var addonPacketInfo)) {
+            Logger.Warn($"Received chunked addon payload for unknown addon ID {chunkAddonData.AddonId}");
+            return null;
+        }
+
+        var packetData = addonPacketInfo.PacketDataInstantiator.Invoke(chunkAddonData.PacketId);
+        packetData.ReadData(new Packet.Packet(chunkAddonData.Payload));
+        return packetData;
+    }
 
     /// <summary>
     /// Check whether the first ID is smaller than the second ID. Accounts for ID wrap-around, by inverse comparison

@@ -17,16 +17,6 @@ namespace SSMP.Networking.Server;
 /// </remarks>
 internal class ServerConnectionManager : ConnectionManager {
     /// <summary>
-    /// Server-side chunk sender used to handle sending chunks.
-    /// </summary>
-    private readonly ChunkSender _chunkSender;
-
-    /// <summary>
-    /// Server-side chunk received used to receive chunks.
-    /// </summary>
-    private readonly ChunkReceiver _chunkReceiver;
-
-    /// <summary>
     /// The ID of the client that this class manages.
     /// </summary>
     private readonly ushort _clientId;
@@ -46,20 +36,12 @@ internal class ServerConnectionManager : ConnectionManager {
     /// </summary>
     public event Action? ConnectionTimeoutEvent;
 
-    /// <summary>
-    /// Whether post-registration chunked addon payloads are allowed to be dispatched.
-    /// </summary>
-    public bool AllowAddonChunks { get; set; }
-
     public ServerConnectionManager(
         PacketManager packetManager,
         ChunkSender chunkSender,
         ChunkReceiver chunkReceiver,
         ushort clientId
-    ) : base(packetManager) {
-        _chunkSender = chunkSender;
-        _chunkReceiver = chunkReceiver;
-
+    ) : base(packetManager, chunkSender) {
         _clientId = clientId;
 
         _timeoutTimer = new Timer {
@@ -68,7 +50,7 @@ internal class ServerConnectionManager : ConnectionManager {
         };
         _timeoutTimer.Elapsed += (_, _) => ConnectionTimeoutEvent?.Invoke();
 
-        _chunkReceiver.ChunkReceivedEvent += OnChunkReceived;
+        chunkReceiver.ChunkReceivedEvent += OnChunkReceived;
     }
 
     /// <summary>
@@ -94,7 +76,7 @@ internal class ServerConnectionManager : ConnectionManager {
     /// </summary>
     /// <param name="callback">The action to execute when the connection is finished.</param>
     public void FinishConnection(Action callback) {
-        _chunkSender.FinishSendingData(callback);
+        ChunkSender.FinishSendingData(callback);
     }
 
     /// <summary>
@@ -133,7 +115,7 @@ internal class ServerConnectionManager : ConnectionManager {
         var packet = new Packet.Packet();
         connectionPacket.CreatePacket(packet);
 
-        _chunkSender.EnqueuePacket(packet);
+        ChunkSender.EnqueuePacket(packet);
     }
 
     /// <summary>
@@ -142,6 +124,18 @@ internal class ServerConnectionManager : ConnectionManager {
     /// </summary>
     /// <param name="packet">The raw packet that contains the data from the chunk.</param>
     private void OnChunkReceived(Packet.Packet packet) {
+        try {
+            HandleChunk(packet);
+        } catch (Exception e) {
+            Logger.Error($"Error processing connection chunk from client {_clientId}: {e}");
+        }
+    }
+
+    /// <summary>
+    /// Dispatch a completed connection-phase chunk. Exceptions are handled by <see cref="OnChunkReceived"/>.
+    /// </summary>
+    /// <param name="packet">The raw packet that contains the data from the chunk.</param>
+    private void HandleChunk(Packet.Packet packet) {
         var connectionPacket = new ServerConnectionPacket();
         if (!connectionPacket.ReadPacket(packet)) {
             Logger.Debug($"Received malformed connection packet chunk from client: {_clientId}");
@@ -165,15 +159,11 @@ internal class ServerConnectionManager : ConnectionManager {
         }
 
         var chunkAddonData = (ChunkAddonData) chunkAddonDataRaw;
-        if (!ServerConnectionPacket.AddonPacketInfoDict.TryGetValue(chunkAddonData.AddonId, out var addonPacketInfo)) {
-            Logger.Warn($"Received chunked addon payload for unknown addon ID {chunkAddonData.AddonId}");
-            return;
-        }
+        var addonPacketData = ReadAddonChunk(ServerConnectionPacket.AddonPacketInfoDict, chunkAddonData);
+        if (addonPacketData == null) return;
 
-        var packetDataInstance = addonPacketInfo.PacketDataInstantiator.Invoke(chunkAddonData.PacketId);
-        packetDataInstance.ReadData(new Packet.Packet(chunkAddonData.Payload));
         PacketManager.HandleServerAddonPacketSingle(
-            _clientId, chunkAddonData.AddonId, chunkAddonData.PacketId, packetDataInstance
+            _clientId, chunkAddonData.AddonId, chunkAddonData.PacketId, addonPacketData
         );
     }
 }
