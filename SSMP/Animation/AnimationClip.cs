@@ -101,6 +101,8 @@ internal enum AnimationClip {
     DownSpikeRecovery,
     DownSpikeRecoveryLand,
     DownSpikeFollowup,
+    DownstabAntic,
+    Downstab,
     UpSlash,
     SlashLand,
     SlashCharged,
@@ -439,6 +441,14 @@ internal enum AnimationClip {
     /// Slash while sprinting/dashing with Beast or Shaman crest
     /// </summary>
     DashAttackSlash,
+    /// <summary>
+    /// Needle Art antic with Seafarer crests
+    /// </summary>
+    NeedleArtAntic,
+    /// <summary>
+    /// Needle Art attack with Seafarer crests
+    /// </summary>
+    NeedleArtAttack,
     /// <summary>
     /// Bind with Shaman crest
     /// </summary>

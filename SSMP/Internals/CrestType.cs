@@ -15,6 +15,8 @@ public enum CrestType : byte {
     Witch,
     Architect,
     Shaman,
+    Seafarer,
+    SeafarerV2,
     Cursed,
     Cloakless
 }
@@ -48,6 +50,10 @@ public static class CrestTypeExt {
                 return "Witch";
             case CrestType.Architect:
                 return "Toolmaster";
+            case CrestType.Seafarer:
+                return "Seafarer";
+            case CrestType.SeafarerV2:
+                return "Seafarer_v2";
             case CrestType.Shaman:
                 return "Spell";
             case CrestType.Cursed:
@@ -84,6 +90,10 @@ public static class CrestTypeExt {
                 return CrestType.Witch;
             case "Toolmaster":
                 return CrestType.Architect;
+            case "Seafarer":
+                return CrestType.Seafarer;
+            case "Seafarer_v2":
+                return CrestType.SeafarerV2;
             case "Spell":
                 return CrestType.Shaman;
             case "Cursed":
@@ -95,13 +105,24 @@ public static class CrestTypeExt {
         }
     }
 
-    /// <summary>
-    /// Check whether the crest type is a form of the Hunter crest. For example, one of the upgraded Hunter crest
-    /// types.
-    /// </summary>
     /// <param name="crestType">The crest type.</param>
-    /// <returns>True if the crest type is a Hunter crest, otherwise false.</returns>
-    public static bool IsHunter(this CrestType crestType) {
-        return crestType is CrestType.Hunter or CrestType.HunterV2 or CrestType.HunterV3;
+    extension(CrestType crestType) {
+        /// <summary>
+        /// Check whether the crest type is a form of the Hunter crest. For example, one of the upgraded Hunter crest
+        /// types.
+        /// </summary>
+        /// <returns>True if the crest type is a Hunter crest, otherwise false.</returns>
+        public bool IsHunter() {
+            return crestType is CrestType.Hunter or CrestType.HunterV2 or CrestType.HunterV3;
+        }
+
+        /// <summary>
+        /// Check whether the crest type is a form of the Seafarer crest. For example, the base or upgraded Seafarer crest
+        /// types.
+        /// </summary>
+        /// <returns>True if the crest type is a Seafarer crest, otherwise false.</returns>
+        public bool IsSeafarer() {
+            return crestType is CrestType.Seafarer or CrestType.SeafarerV2;
+        }
     }
 }

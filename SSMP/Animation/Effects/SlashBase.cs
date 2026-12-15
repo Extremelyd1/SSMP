@@ -15,15 +15,6 @@ namespace SSMP.Animation.Effects;
 /// Abstract base class for the animation effect of nail slashes.
 /// </summary>
 internal abstract class SlashBase : ParryableEffect {
-    /// <summary>
-    /// HeroNailImbuement.GetCurrentElement(bool), where the argument says whether the slash is a nail art.
-    /// </summary>
-    // TODO: call GetCurrentElement(false) directly once Silksong.GameLibs ships game build 1.1.33339
-    private static readonly Func<HeroNailImbuement, bool, NailElements> GetCurrentElement =
-        (Func<HeroNailImbuement, bool, NailElements>) typeof(HeroNailImbuement)
-            .GetMethod("GetCurrentElement", [typeof(bool)])!
-            .CreateDelegate(typeof(Func<HeroNailImbuement, bool, NailElements>));
-
     /// <inheritdoc/>
     public abstract override void Play(GameObject playerObject, CrestType crestType, byte[]? effectInfo);
 
@@ -43,7 +34,7 @@ internal abstract class SlashBase : ParryableEffect {
             slashEffects.Add(SlashEffect.BeastRageMode);
         }
 
-        var currentElement = GetCurrentElement(HeroController.instance.NailImbuement, false);
+        var currentElement = HeroController.instance.NailImbuement.GetCurrentElement(false);
         if (currentElement == NailElements.Fire) {
             slashEffects.Add(SlashEffect.Flintslate);
         } else if (currentElement == NailElements.Poison) {
@@ -264,6 +255,8 @@ internal abstract class SlashBase : ParryableEffect {
                             configGroup,
                             isInBeastRageMode ? "SpinSlash Rage" : "SpinSlash"
                         );
+                    case CrestType.Seafarer or CrestType.SeafarerV2:
+                        return GetNailSlashInCrestObjectFromName(configGroup, "Downstab");
                     case CrestType.Shaman:
                         return GetNailSlashInCrestObjectFromName(configGroup, "DownSlash");
                 }
@@ -285,6 +278,13 @@ internal abstract class SlashBase : ParryableEffect {
                     return GetNailSlashInCrestObjectFromName(
                         configGroup,
                         isInBeastRageMode ? "DashSlash Rage" : "DashSlash"
+                    );
+                }
+
+                if (crestType.IsSeafarer()) {
+                    return GetNailSlashInCrestObjectFromName(
+                        configGroup, 
+                        "Dash Stab"
                     );
                 }
 
