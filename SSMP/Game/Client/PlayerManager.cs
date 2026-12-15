@@ -566,6 +566,12 @@ internal class PlayerManager : IPlayerManager {
         }
 
         nameObject.SetActive(_serverSettings.DisplayNames);
+
+        // The local player container flips scale when walking to the left. Adding this component will adjust the
+        // scale of the username automatically to ensure it is readable
+        if (playerContainer.name.StartsWith("Hero_Hornet")) {
+            nameObject.AddComponent<KeepScale>();
+        }
     }
 
     /// <summary>
