@@ -15,6 +15,15 @@ namespace SSMP.Animation.Effects;
 /// Abstract base class for the animation effect of nail slashes.
 /// </summary>
 internal abstract class SlashBase : ParryableEffect {
+    /// <summary>
+    /// HeroNailImbuement.GetCurrentElement(bool), where the argument says whether the slash is a nail art.
+    /// </summary>
+    // TODO: call GetCurrentElement(false) directly once Silksong.GameLibs ships game build 1.1.33339
+    private static readonly Func<HeroNailImbuement, bool, NailElements> GetCurrentElement =
+        (Func<HeroNailImbuement, bool, NailElements>) typeof(HeroNailImbuement)
+            .GetMethod("GetCurrentElement", [typeof(bool)])!
+            .CreateDelegate(typeof(Func<HeroNailImbuement, bool, NailElements>));
+
     /// <inheritdoc/>
     public abstract override void Play(GameObject playerObject, CrestType crestType, byte[]? effectInfo);
 
@@ -34,7 +43,7 @@ internal abstract class SlashBase : ParryableEffect {
             slashEffects.Add(SlashEffect.BeastRageMode);
         }
 
-        var currentElement = HeroController.instance.NailImbuement.CurrentElement;
+        var currentElement = GetCurrentElement(HeroController.instance.NailImbuement, false);
         if (currentElement == NailElements.Fire) {
             slashEffects.Add(SlashEffect.Flintslate);
         } else if (currentElement == NailElements.Poison) {

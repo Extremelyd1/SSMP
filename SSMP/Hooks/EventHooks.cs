@@ -3,6 +3,7 @@ using System.Collections;
 using System.Collections.Generic;
 using System.Reflection;
 using GlobalEnums;
+using Mono.Cecil.Cil;
 using MonoMod.Cil;
 using MonoMod.RuntimeDetour;
 using TeamCherry.Localization;
@@ -83,7 +84,14 @@ public static class EventHooks {
     /// <summary>
     /// Hook for HeroController.Die
     /// </summary>
-    private static Hook? _heroControllerDieHook;
+    private static ILHook? _heroControllerDieHook;
+
+    /// <summary>
+    /// HeroController.Die, whose second argument is a DeathTypes value.
+    /// </summary>
+    // TODO: hook Die directly with DeathTypes once Silksong.GameLibs ships game build 1.1.33339
+    private static readonly MethodInfo DieMethod =
+        typeof(HeroController).GetMethod(nameof(HeroController.Die), BindingFlags)!;
 
     /// <summary>
     /// Hook for HeroControllerUseLavaBell
@@ -320,10 +328,7 @@ public static class EventHooks {
             OnHeroControllerUpdate
         );
 
-        _heroControllerDieHook = new Hook(
-            typeof(HeroController).GetMethod(nameof(HeroController.Die), BindingFlags),
-            OnHeroControllerDie
-        );
+        _heroControllerDieHook = new ILHook(DieMethod, OnHeroControllerDie);
 
         _heroControllerUseLavaBellHook = new Hook(
             typeof(HeroController).GetMethod(nameof(HeroController.UseLavaBell), BindingFlags),
@@ -497,15 +502,20 @@ public static class EventHooks {
         HeroControllerUpdate?.Invoke(self);
     }
 
-    private static IEnumerator OnHeroControllerDie(
-        Func<HeroController, bool, bool, IEnumerator> orig,
-        HeroController self,
-        bool nonLethal,
-        bool frostDeath
-        ) {
-        HeroControllerDie?.Invoke(nonLethal, frostDeath);
+    /// <summary>
+    /// Observe the death before the coroutine starts, leaving the original death type intact.
+    /// </summary>
+    private static void OnHeroControllerDie(ILContext il) {
+        var cursor = new ILCursor(il);
+        cursor.Emit(OpCodes.Ldarg_1);
+        cursor.Emit(OpCodes.Ldarg_2);
+        // TODO: remove this Frost lookup by name once Silksong.GameLibs ships game build 1.1.33339; compare with
+        // DeathTypes.Frost directly, or pass the whole DeathTypes through HeroControllerDie
+        var deathTypes = DieMethod.GetParameters()[1].ParameterType;
+        cursor.Emit(OpCodes.Ldc_I4, Convert.ToInt32(Enum.Parse(deathTypes, "Frost")));
+        cursor.Emit(OpCodes.Ceq);
 
-        return orig(self, nonLethal, frostDeath);
+        cursor.EmitDelegate<Action<bool, bool>>((nonLethal, frost) => HeroControllerDie?.Invoke(nonLethal, frost));
     }
 
     private static void OnUseLavaBell(Action<HeroController> orig, HeroController self) {
