@@ -34,7 +34,7 @@ internal abstract class SlashBase : ParryableEffect {
             slashEffects.Add(SlashEffect.BeastRageMode);
         }
 
-        var currentElement = HeroController.instance.NailImbuement.CurrentElement;
+        var currentElement = HeroController.instance.NailImbuement.GetCurrentElement(false);
         if (currentElement == NailElements.Fire) {
             slashEffects.Add(SlashEffect.Flintslate);
         } else if (currentElement == NailElements.Poison) {
@@ -255,6 +255,8 @@ internal abstract class SlashBase : ParryableEffect {
                             configGroup,
                             isInBeastRageMode ? "SpinSlash Rage" : "SpinSlash"
                         );
+                    case CrestType.Seafarer or CrestType.SeafarerV2:
+                        return GetNailSlashInCrestObjectFromName(configGroup, "Downstab");
                     case CrestType.Shaman:
                         return GetNailSlashInCrestObjectFromName(configGroup, "DownSlash");
                 }
@@ -276,6 +278,13 @@ internal abstract class SlashBase : ParryableEffect {
                     return GetNailSlashInCrestObjectFromName(
                         configGroup,
                         isInBeastRageMode ? "DashSlash Rage" : "DashSlash"
+                    );
+                }
+
+                if (crestType.IsSeafarer()) {
+                    return GetNailSlashInCrestObjectFromName(
+                        configGroup, 
+                        "Dash Stab"
                     );
                 }
 

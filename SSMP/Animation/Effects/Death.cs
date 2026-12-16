@@ -35,6 +35,7 @@ internal class Death : AnimationEffect {
     }
 
     /// <inheritdoc/>
+    /// TODO: implement Salt death effect from HeroController.DeathTypes.Salt
     public override void Play(GameObject playerObject, CrestType crestType, byte[]? effectInfo) {
         // Play frost death if applicable (effect info contains a single byte with the value '1')
         if (effectInfo is [1]) {
