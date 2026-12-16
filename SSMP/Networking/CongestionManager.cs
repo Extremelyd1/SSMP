@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using SSMP.Logging;
 using SSMP.Networking.Packet.Update;
+using SSMP.Networking.Update;
 
 namespace SSMP.Networking;
 
@@ -96,7 +97,8 @@ internal class CongestionManager<TOutgoing, TPacketId>
         _currentSwitchTimeThreshold = 10000;
 
         _belowThresholdStopwatch = new Stopwatch();
-        _currentCongestionStopwatch = new Stopwatch();
+        // Starts in non-congested mode, so time spent there counts from the beginning
+        _currentCongestionStopwatch = Stopwatch.StartNew();
     }
 
     /// <summary>
@@ -170,6 +172,9 @@ internal class CongestionManager<TOutgoing, TPacketId>
 
         _isChannelCongested = false;
         _updateManager.CurrentSendRate = HighSendRate;
+
+        // The below-threshold timer only applies to the congested state, so don't carry it into the next one
+        _belowThresholdStopwatch.Reset();
 
         // Reset whether we have spent the threshold in non-congested mode
         _spentTimeThreshold = false;

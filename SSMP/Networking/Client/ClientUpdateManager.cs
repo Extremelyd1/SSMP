@@ -1,13 +1,12 @@
 using System.Collections.Generic;
 using SSMP.Animation;
 using SSMP.Game;
-using SSMP.Game.Client.Entity;
 using SSMP.Game.Settings;
 using SSMP.Internals;
 using SSMP.Math;
-using SSMP.Networking.Packet;
 using SSMP.Networking.Packet.Data;
 using SSMP.Networking.Packet.Update;
+using SSMP.Networking.Update;
 
 namespace SSMP.Networking.Client;
 
@@ -16,92 +15,35 @@ namespace SSMP.Networking.Client;
 /// </summary>
 internal class ClientUpdateManager : UpdateManager<ServerUpdatePacket, ServerUpdatePacketId> {
     /// <summary>
-    /// The outgoing packet currently indexed by <see cref="_entityUpdatesById"/>.
+    /// Chat messages that are waiting for a packet. A packet carries a single chat message, so messages set within
+    /// the same tick are spread over following packets instead of overwriting each other.
     /// </summary>
-    private ServerUpdatePacket? _entityUpdateIndexPacket;
-
-    /// <summary>
-    /// Entity updates in the indexed packet, keyed by packet and entity identifiers.
-    /// </summary>
-    private readonly Dictionary<(ServerUpdatePacketId PacketId, ushort EntityId), BaseEntityUpdate>
-        _entityUpdatesById = new();
+    private readonly Queue<string> _pendingChatMessages = new();
 
     /// <inheritdoc />
-    public override void ResendReliableData(ServerUpdatePacket lostPacket) {
-        // Transports with built-in reliability (e.g., Steam P2P) don't need app-level resending
-        if (!RequiresReliability) {
-            return;
-        }
+    protected override ServerUpdatePacketId SliceId => ServerUpdatePacketId.Slice;
 
-        lock (Lock) {
-            CurrentUpdatePacket.SetLostReliableData(lostPacket);
-        }
-    }
+    /// <inheritdoc />
+    protected override ServerUpdatePacketId SliceAckId => ServerUpdatePacketId.SliceAck;
+
+    /// <inheritdoc />
+    protected override ServerUpdatePacketId EntitySpawnId => ServerUpdatePacketId.EntitySpawn;
+
+    /// <inheritdoc />
+    protected override ServerUpdatePacketId EntityUpdateId => ServerUpdatePacketId.EntityUpdate;
+
+    /// <inheritdoc />
+    protected override ServerUpdatePacketId ReliableEntityUpdateId => ServerUpdatePacketId.ReliableEntityUpdate;
+
+    /// <inheritdoc />
+    protected override ServerUpdatePacketId SaveUpdateId => ServerUpdatePacketId.SaveUpdate;
 
     /// <summary>
     /// Find an existing or create a new PlayerUpdate instance in the current update packet.
     /// </summary>
     /// <returns>The existing or new PlayerUpdate instance.</returns>
     private PlayerUpdate FindOrCreatePlayerUpdate() {
-        if (!CurrentUpdatePacket.TryGetSendingPacketData(
-                ServerUpdatePacketId.PlayerUpdate,
-                out var packetData
-            )) {
-            packetData = new PlayerUpdate();
-            CurrentUpdatePacket.SetSendingPacketData(ServerUpdatePacketId.PlayerUpdate, packetData);
-        }
-
-        return (PlayerUpdate) packetData;
-    }
-
-    /// <summary>
-    /// Get or create a packet data collection for the specified packet ID.
-    /// </summary>
-    private PacketDataCollection<T> GetOrCreateCollection<T>(ServerUpdatePacketId packetId)
-        where T : IPacketData, new() {
-        if (CurrentUpdatePacket.TryGetSendingPacketData(packetId, out var packetData)) {
-            return (PacketDataCollection<T>) packetData;
-        }
-
-        var collection = new PacketDataCollection<T>();
-        CurrentUpdatePacket.SetSendingPacketData(packetId, collection);
-        return collection;
-    }
-
-    /// <summary>
-    /// Send a slice packet immediately, bypassing the gameplay tick loop.
-    /// </summary>
-    /// <param name="chunkId">The ID of the chunk the slice belongs to.</param>
-    /// <param name="sliceId">The ID of the slice within the chunk.</param>
-    /// <param name="numSlices">The number of slices in the chunk.</param>
-    /// <param name="data">The raw data in the slice as a byte array.</param>
-    public void SetSliceData(byte chunkId, ushort sliceId, ushort numSlices, byte[] data) {
-        var slicePacket = new ServerUpdatePacket();
-        slicePacket.SetSendingPacketData(ServerUpdatePacketId.Slice, new SliceData {
-            ChunkId = chunkId,
-            SliceId = sliceId,
-            NumSlices = numSlices,
-            Data = data
-        });
-        SendSlicePacket(slicePacket);
-    }
-
-    /// <summary>
-    /// Set slice acknowledgement data in the current packet.
-    /// </summary>
-    /// <param name="chunkId">The ID of the chunk the slice belongs to.</param>
-    /// <param name="numSlices">The number of slices in the chunk.</param>
-    /// <param name="acked">A boolean array containing whether a certain slice in the chunk was acknowledged.</param>
-    public void SetSliceAckData(byte chunkId, ushort numSlices, bool[] acked) {
-        var sliceAckData = new SliceAckData {
-            ChunkId = chunkId,
-            NumSlices = numSlices,
-            Acked = acked
-        };
-
-        lock (Lock) {
-            CurrentUpdatePacket.SetSendingPacketData(ServerUpdatePacketId.SliceAck, sliceAckData);
-        }
+        return FindOrCreateSendingData<PlayerUpdate>(ServerUpdatePacketId.PlayerUpdate);
     }
 
     /// <summary>
@@ -146,15 +88,7 @@ internal class ClientUpdateManager : UpdateManager<ServerUpdatePacket, ServerUpd
     /// <param name="hasIcon">Whether the player has a map icon.</param>
     public void UpdatePlayerMapIcon(bool hasIcon) {
         lock (Lock) {
-            if (!CurrentUpdatePacket.TryGetSendingPacketData(
-                    ServerUpdatePacketId.PlayerMapUpdate,
-                    out var packetData
-                )) {
-                packetData = new PlayerMapUpdate();
-                CurrentUpdatePacket.SetSendingPacketData(ServerUpdatePacketId.PlayerMapUpdate, packetData);
-            }
-
-            ((PlayerMapUpdate) packetData).HasIcon = hasIcon;
+            FindOrCreateSendingData<PlayerMapUpdate>(ServerUpdatePacketId.PlayerMapUpdate).HasIcon = hasIcon;
         }
     }
 
@@ -179,112 +113,6 @@ internal class ClientUpdateManager : UpdateManager<ServerUpdatePacket, ServerUpd
     }
 
     /// <summary>
-    /// Set entity spawn data for an entity that spawned later in the scene.
-    /// </summary>
-    /// <param name="id">The ID of the entity.</param>
-    /// <param name="spawningType">The type of the entity that spawned the new entity.</param>
-    /// <param name="spawnedType">The type of the entity that was spawned.</param>
-    public void SetEntitySpawn(ushort id, EntityType spawningType, EntityType spawnedType) {
-        lock (Lock) {
-            var entitySpawnCollection = GetOrCreateCollection<EntitySpawn>(ServerUpdatePacketId.EntitySpawn);
-            entitySpawnCollection.DataInstances.Add(
-                new EntitySpawn {
-                    Id = id,
-                    SpawningType = spawningType,
-                    SpawnedType = spawnedType
-                }
-            );
-        }
-    }
-
-    /// <summary>
-    /// Find an existing or create a new EntityUpdate instance in the current update packet.
-    /// </summary>
-    /// <param name="entityId">The ID of the entity.</param>
-    /// <param name="packetId">The packet ID for the entity update type.</param>
-    /// <typeparam name="T">The type of the entity update. Either <see cref="EntityUpdate"/> or
-    /// <see cref="ReliableEntityUpdate"/>.</typeparam>
-    /// <returns>The existing or new EntityUpdate instance.</returns>
-    private T FindOrCreateEntityUpdate<T>(ushort entityId, ServerUpdatePacketId packetId)
-        where T : BaseEntityUpdate, new() {
-        // Start a fresh index per packet.
-        if (!ReferenceEquals(_entityUpdateIndexPacket, CurrentUpdatePacket)) {
-            _entityUpdateIndexPacket = CurrentUpdatePacket;
-            _entityUpdatesById.Clear();
-        }
-
-        var key = (packetId, entityId);
-        // Reuse the update already queued.
-        if (_entityUpdatesById.TryGetValue(key, out var existingUpdate)) {
-            return (T) existingUpdate;
-        }
-
-        var entityUpdateCollection = GetOrCreateCollection<T>(packetId);
-
-        // Create new entity update
-        var entityUpdate = new T { Id = entityId };
-        entityUpdateCollection.DataInstances.Add(entityUpdate);
-        // Index the newly queued update.
-        _entityUpdatesById.Add(key, entityUpdate);
-        return entityUpdate;
-    }
-
-    /// <summary>
-    /// Update an entity's position in the current packet.
-    /// </summary>
-    /// <param name="entityId">The ID of the entity.</param>
-    /// <param name="position">The new position of the entity.</param>
-    public void UpdateEntityPosition(ushort entityId, Vector2 position) {
-        lock (Lock) {
-            var entityUpdate = FindOrCreateEntityUpdate<EntityUpdate>(entityId, ServerUpdatePacketId.EntityUpdate);
-            entityUpdate.UpdateTypes.Add(EntityUpdateType.Position);
-            entityUpdate.Position = position;
-        }
-    }
-
-    /// <summary>
-    /// Update an entity's scale in the current packet.
-    /// </summary>
-    /// <param name="entityId">The ID of the entity.</param>
-    /// <param name="scale">The scale data of the entity.</param>
-    public void UpdateEntityScale(ushort entityId, EntityUpdate.ScaleData scale) {
-        lock (Lock) {
-            var entityUpdate = FindOrCreateEntityUpdate<EntityUpdate>(entityId, ServerUpdatePacketId.EntityUpdate);
-            entityUpdate.UpdateTypes.Add(EntityUpdateType.Scale);
-            entityUpdate.Scale = scale;
-        }
-    }
-
-    /// <summary>
-    /// Update an entity's animation ID in the current packet.
-    /// </summary>
-    /// <param name="entityId">The ID of the entity.</param>
-    /// <param name="animationId">The new animation ID of the entity.</param>
-    /// <param name="animationWrapMode">The wrap mode of the animation of the entity.</param>
-    public void UpdateEntityAnimation(ushort entityId, byte animationId, byte animationWrapMode) {
-        lock (Lock) {
-            var entityUpdate = FindOrCreateEntityUpdate<EntityUpdate>(entityId, ServerUpdatePacketId.EntityUpdate);
-            entityUpdate.UpdateTypes.Add(EntityUpdateType.Animation);
-            entityUpdate.AnimationId = animationId;
-            entityUpdate.AnimationWrapMode = animationWrapMode;
-        }
-    }
-
-    /// <summary>
-    /// Update whether an entity is active or not.
-    /// </summary>
-    /// <param name="entityId">The ID of the entity.</param>
-    /// <param name="isActive">Whether the entity is active or not.</param>
-    public void UpdateEntityIsActive(ushort entityId, bool isActive) {
-        lock (Lock) {
-            var entityUpdate =
-                FindOrCreateEntityUpdate<ReliableEntityUpdate>(entityId, ServerUpdatePacketId.ReliableEntityUpdate);
-            entityUpdate.UpdateTypes.Add(EntityUpdateType.Active);
-            entityUpdate.IsActive = isActive;
-        }
-    }
-
-    /// <summary>
     /// Add data to an entity's update in the current packet.
     /// </summary>
     /// <param name="entityId">The ID of the entity.</param>
@@ -292,31 +120,9 @@ internal class ClientUpdateManager : UpdateManager<ServerUpdatePacket, ServerUpd
     public void AddEntityData(ushort entityId, EntityNetworkData data) {
         lock (Lock) {
             var entityUpdate =
-                FindOrCreateEntityUpdate<ReliableEntityUpdate>(entityId, ServerUpdatePacketId.ReliableEntityUpdate);
+                FindOrCreateEntityUpdate<ReliableEntityUpdate>(entityId, ReliableEntityUpdateId);
             entityUpdate.UpdateTypes.Add(EntityUpdateType.Data);
             entityUpdate.GenericData.Add(data);
-        }
-    }
-
-    /// <summary>
-    /// Add host entity FSM data to the current packet.
-    /// </summary>
-    /// <param name="entityId">The ID of the entity.</param>
-    /// <param name="fsmIndex">The index of the FSM of the entity.</param>
-    /// <param name="data">The host FSM data to add.</param>
-    public void AddEntityHostFsmData(ushort entityId, byte fsmIndex, EntityHostFsmData data) {
-        lock (Lock) {
-            var entityUpdate =
-                FindOrCreateEntityUpdate<ReliableEntityUpdate>(entityId, ServerUpdatePacketId.ReliableEntityUpdate);
-            entityUpdate.UpdateTypes.Add(EntityUpdateType.HostFsm);
-
-            if (entityUpdate.HostFsmData.TryGetValue(fsmIndex, out var existingData)) {
-                existingData.MergeData(data);
-            } else {
-                var pooledData = ObjectPool<EntityHostFsmData>.Get();
-                pooledData.MergeData(data);
-                entityUpdate.HostFsmData.Add(fsmIndex, pooledData);
-            }
         }
     }
 
@@ -376,32 +182,32 @@ internal class ClientUpdateManager : UpdateManager<ServerUpdatePacket, ServerUpd
     }
 
     /// <summary>
-    /// Set a chat message in the current packet.
+    /// Queue a chat message to be sent. At most one queued message is put in each outgoing packet.
     /// </summary>
     /// <param name="message">The string message.</param>
     public void SetChatMessage(string message) {
-        var chatMessage = new ChatMessage { Message = message };
-
         lock (Lock) {
-            CurrentUpdatePacket.SetSendingPacketData(ServerUpdatePacketId.ChatMessage, chatMessage);
+            _pendingChatMessages.Enqueue(message);
         }
     }
 
-    /// <summary>
-    /// Set save update data.
-    /// </summary>
-    /// <param name="index">The index of the save data entry.</param>
-    /// <param name="value">The array of bytes that represents the changed value.</param>
-    public void SetSaveUpdate(ushort index, byte[] value) {
-        lock (Lock) {
-            var saveUpdateCollection = GetOrCreateCollection<SaveUpdate>(ServerUpdatePacketId.SaveUpdate);
-            saveUpdateCollection.DataInstances.Add(
-                new SaveUpdate {
-                    SaveDataIndex = index,
-                    Value = value
-                }
-            );
+    /// <inheritdoc />
+    protected override void PrepareCurrentPacket() {
+        // Don't overwrite a chat message that is already in the packet
+        if (_pendingChatMessages.Count == 0
+            || CurrentUpdatePacket.TryGetSendingPacketData(ServerUpdatePacketId.ChatMessage, out _)) {
+            return;
         }
+
+        CurrentUpdatePacket.SetSendingPacketData(
+            ServerUpdatePacketId.ChatMessage,
+            new ChatMessage { Message = _pendingChatMessages.Dequeue() }
+        );
+    }
+
+    /// <inheritdoc />
+    protected override void ClearPendingData() {
+        _pendingChatMessages.Clear();
     }
 
     /// <summary>
@@ -409,11 +215,7 @@ internal class ClientUpdateManager : UpdateManager<ServerUpdatePacket, ServerUpd
     /// </summary>
     /// <param name="serverSettings">The server settings instance that contains the updated values.</param>
     public void SetServerSettingsUpdate(ServerSettings serverSettings) {
-        var settingsUpdate = new ServerSettingsUpdate { ServerSettings = serverSettings };
-
-        lock (Lock) {
-            CurrentUpdatePacket.SetSendingPacketData(ServerUpdatePacketId.ServerSettings, settingsUpdate);
-        }
+        SetServerSettingsData(ServerUpdatePacketId.ServerSettings, serverSettings);
     }
 
     /// <summary>
@@ -430,15 +232,8 @@ internal class ClientUpdateManager : UpdateManager<ServerUpdatePacket, ServerUpd
         }
 
         lock (Lock) {
-            if (!CurrentUpdatePacket.TryGetSendingPacketData(
-                    ServerUpdatePacketId.PlayerSetting,
-                    out var packetData
-                )) {
-                packetData = new ServerPlayerSettingUpdate();
-                CurrentUpdatePacket.SetSendingPacketData(ServerUpdatePacketId.PlayerSetting, packetData);
-            }
-
-            var playerSettingUpdate = (ServerPlayerSettingUpdate) packetData;
+            var playerSettingUpdate =
+                FindOrCreateSendingData<ServerPlayerSettingUpdate>(ServerUpdatePacketId.PlayerSetting);
 
             if (team.HasValue) {
                 playerSettingUpdate.UpdateTypes.Add(PlayerSettingUpdateType.Team);
