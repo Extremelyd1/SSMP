@@ -210,7 +210,9 @@ internal enum AnimationClip {
     
     BindChargeGround,
     BindChargeAir,
+    BindChargeAirAlt,
     BindBurstAir,
+    BindBurstAirAlt,
     BindBurstGround,
     BindCursedEnd,
     BindCursedMid,
