@@ -434,7 +434,17 @@ internal abstract class ServerManager : IServerManager {
             RegisterPacketHandlers();
 
             // Start server again with given port
-            NetServer.Start(port, transportServer);
+            try {
+                NetServer.Start(port, transportServer);
+            } catch {
+                // The net server is not started, so StopInternal would skip removing these
+                DeregisterCommands();
+                DeregisterPacketHandlers();
+
+                // TODO: Callers do not catch this, so a failed start only shows up in the log. Return the result
+                // TODO: instead and let the mod and the launcher tell the user that the server could not start.
+                throw;
+            }
         }
     }
 
@@ -1824,7 +1834,7 @@ internal abstract class ServerManager : IServerManager {
                 }
 
                 NetServer.GetUpdateManagerForClient(otherId)
-                          ?.AddOtherPlayerSettingUpdateData(id, crestType: crestType);
+                         ?.AddOtherPlayerSettingUpdateData(id, crestType: crestType);
             }
         }
     }

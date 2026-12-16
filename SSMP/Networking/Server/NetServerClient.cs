@@ -72,6 +72,13 @@ internal class NetServerClient : IDisposable {
     public IEncryptedTransportClient TransportClient { get; }
 
     /// <summary>
+    /// Received data of this client that was not included in a packet object yet. Only used by the server processing
+    /// thread. Kept per client, because the start of a packet from one client must never be joined with data from
+    /// another.
+    /// </summary>
+    public byte[]? LeftoverData;
+
+    /// <summary>
     /// Construct the client with the given transport client.
     /// </summary>
     /// <param name="transportClient">The encrypted transport client.</param>
@@ -91,6 +98,23 @@ internal class NetServerClient : IDisposable {
         };
         UpdateManager.EnqueueChunkPacketAction = ChunkSender.EnqueuePacket;
         ConnectionManager = new ServerConnectionManager(packetManager, ChunkSender, ChunkReceiver, Id);
+    }
+
+    /// <summary>
+    /// Run the given start of this client, unless it was already disposed. Start and dispose never overlap, so a client
+    /// that is removed while it starts is disposed after the start and nothing it started keeps running.
+    /// </summary>
+    /// <param name="start">The action that starts the client.</param>
+    /// <returns>True if the start ran; false if the client was already disposed.</returns>
+    public bool TryStart(Action start) {
+        lock (_disposeLock) {
+            if (_isDisposed) {
+                return false;
+            }
+
+            start();
+            return true;
+        }
     }
 
     /// <summary>
