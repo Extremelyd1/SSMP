@@ -148,8 +148,8 @@ internal sealed class PauseManager {
     /// Event callback fired when the hero dies.
     /// </summary>
     /// <param name="nonLethal">Whether the death was non-lethal.</param>
-    /// <param name="frostDeath">Whether the death was caused by frost.</param>
-    private void HeroControllerDieHook(bool nonLethal, bool frostDeath) {
+    /// <param name="deathTypes">The damage type that caused the death.</param>
+    private void HeroControllerDieHook(bool nonLethal, HeroController.DeathTypes deathTypes) {
         ImmediateUnpauseIfPaused();
     }
 

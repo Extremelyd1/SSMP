@@ -1085,13 +1085,17 @@ internal class AnimationManager {
     /// <summary>
     /// Callback for when the local player dies.
     /// </summary>
-    private void OnDeath(bool nonLethal, bool frostDeath) {
+    private void OnDeath(bool nonLethal, HeroController.DeathTypes deathTypes) {
         if (!_netClient.IsConnected) {
             return;
         }
 
         Logger.Debug("Client has died, sending PlayerDeath data");
-        _netClient.UpdateManager.UpdatePlayerAnimation(AnimationClip.Death, 0, [(byte) (frostDeath ? 1 : 0)]);
+        _netClient.UpdateManager.UpdatePlayerAnimation(
+            AnimationClip.Death, 
+            0, 
+            [(byte) deathTypes]
+        );
 
         // The animation only shows the death to others, the server also needs to know for Steel Soul and scene
         // hosting. A non-lethal death does not end a Steel Soul run, so it must not wipe the save
