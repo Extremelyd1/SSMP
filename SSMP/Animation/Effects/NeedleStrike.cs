@@ -41,6 +41,11 @@ internal class NeedleStrike : DamageAnimationEffect {
     /// Cached game object for the charge slash for Architect crest.
     /// </summary>
     private static GameObject? _chargeSlashArchitect;
+    
+    /// <summary>
+    /// Cached game object for the charge slash for Seafarer crests.
+    /// </summary>
+    private static GameObject? _chargeSlashSeafarer;
 
     /// <summary>
     /// Cached game object for the charge slash for Shaman crest.
@@ -327,6 +332,30 @@ internal class NeedleStrike : DamageAnimationEffect {
                 AudioUtil.PlayAudio(_architectAudioEvent, playerObject);
                 strikeObj.SetActive(true);
             }, 0.2777778f);
+
+            strikeObj.DestroyAfterTime(5f);
+            return;
+        }
+        
+        if (crestType.IsSeafarer()) {
+            // Seafarer crest "Needle Art Antic" animation clip triggers
+            _chargeSlashSeafarer ??= _localAttacks.FindGameObjectInChildren("Charge Slash Seafarer");
+            if (_chargeSlashSeafarer == null) {
+                Logger.Warn("Could not find Charge Slash Seafarer in local attacks");
+                return;
+            }
+
+            // _seafarerAudioEvent ??= GetOrFindNailArtsFsm().GetFirstAction<PlayAudioEvent>("Drill Sfx");
+
+            var strikeObj = Object.Instantiate(_chargeSlashSeafarer, playerAttacks.transform);
+            strikeObj.layer = AttackLayer;
+            strikeObj.name = "Needle Strike (Seafarer)";
+
+            Object.Destroy(strikeObj.GetComponent<KeepWorldPosition>());
+            
+            ModifyDamagingSlashObject(strikeObj.FindGameObjectInChildren("slash 01"), damage);
+            
+            strikeObj.ActivateAfterTime(0.25f);
 
             strikeObj.DestroyAfterTime(5f);
             return;
