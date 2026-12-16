@@ -139,6 +139,8 @@ internal class AnimationManager {
         { "Downspike Recovery", AnimationClip.DownSpikeRecovery },
         { "Downspike Recovery Land", AnimationClip.DownSpikeRecoveryLand },
         { "Downspike Followup", AnimationClip.DownSpikeFollowup },
+        { "Downstab Antic", AnimationClip.DownstabAntic },
+        { "Downstab", AnimationClip.Downstab },
         { "UpSlash", AnimationClip.UpSlash },
         { "Slash Land", AnimationClip.SlashLand },
         { "Slash_Charged", AnimationClip.SlashCharged },
@@ -236,7 +238,9 @@ internal class AnimationManager {
         { "Sit Map Close", AnimationClip.SitMapClose },
         { "BindCharge Ground", AnimationClip.BindChargeGround },
         { "BindCharge Air", AnimationClip.BindChargeAir },
+        { "BindCharge Air Alt", AnimationClip.BindChargeAirAlt },
         { "BindBurst Air", AnimationClip.BindBurstAir },
+        { "BindBurst Air Alt", AnimationClip.BindBurstAirAlt },
         { "BindBurst Ground", AnimationClip.BindBurstGround },
         { "Reserve BindBurst Air", AnimationClip.ReserveBindBurstAir },
         { "Reserve BindBurst Ground", AnimationClip.ReserveBindBurstGround },
@@ -347,6 +351,8 @@ internal class AnimationManager {
         { "Quick Craft Air", AnimationClip.QuickCraftAir },
         { "Dash Attack Leap", AnimationClip.DashAttackLeap },
         { "Dash Attack Slash", AnimationClip.DashAttackSlash },
+        { "Needle Art Antic", AnimationClip.NeedleArtAntic },
+        { "Needle Art Attack", AnimationClip.NeedleArtAttack },
         { "BindCharge Ground Land", AnimationClip.BindChargeGroundLand },
         { "BindCharge Heal Burst", AnimationClip.BindChargeHealBurst },
         { "BindCharge End", AnimationClip.BindChargeEnd },
@@ -639,8 +645,9 @@ internal class AnimationManager {
         { AnimationClip.SlashAlt, new Slash(SlashBase.SlashType.NormalAlt) },
         { AnimationClip.UpSlash, new Slash(SlashBase.SlashType.Up) },
         { AnimationClip.WallSlash, new Slash(SlashBase.SlashType.Wall) },
-        { AnimationClip.DownSpike, new DownSpike() }, // Hunter Crest down slash
-        { AnimationClip.DownSpikeCharged, new DownSpike() }, // Architect Crest charged down slash
+        { AnimationClip.DownSpike, DownSpike.Instance }, // Hunter Crest down slash
+        { AnimationClip.Downstab, DownSpike.Instance }, // Seafarer crests down slash
+        { AnimationClip.DownSpikeCharged, DownSpike.Instance }, // Architect Crest charged down slash
         { AnimationClip.V3DownSlash, new Slash(SlashBase.SlashType.Down) },
         { AnimationClip.DownSlash, new Slash(SlashBase.SlashType.Down) },
         { AnimationClip.DownSlashAlt, new Slash(SlashBase.SlashType.DownAlt) },
@@ -660,11 +667,13 @@ internal class AnimationManager {
         { AnimationClip.SlashCharged, new NeedleStrike(false) },
         { AnimationClip.SlashChargedLoop, new NeedleStrike(true) },
         { AnimationClip.NeedleArtDash, new NeedleStrike(false) },
+        { AnimationClip.NeedleArtAntic, new NeedleStrike(false) },
         { AnimationClip.BindChargeGround, new Bind() },
         { AnimationClip.BindChargeGroundLand, new Bind { BindState = Bind.State.ShamanDoneFalling } },
         { AnimationClip.BindBurstGround, BindBurst.Instance },
         { AnimationClip.BindChargeHealBurst, BindBurst.Instance },
         { AnimationClip.BindBurstAir, BindBurst.Instance },
+        { AnimationClip.BindBurstAirAlt, BindBurst.Instance },
         { AnimationClip.RageBindBurst, BindBurst.Instance },
         { AnimationClip.Death, new Death() },
         { AnimationClip.DoubleJump, new FaydownCloak() },
@@ -709,7 +718,14 @@ internal class AnimationManager {
 
     #endregion
 
+    /// <summary>
+    /// The net client for sending animation updates.
+    /// </summary>
     private readonly NetClient _netClient;
+
+    /// <summary>
+    /// The player manager to get player objects.
+    /// </summary>
     private readonly PlayerManager _playerManager;
 
     /// <summary>

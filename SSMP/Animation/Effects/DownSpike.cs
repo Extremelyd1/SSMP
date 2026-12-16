@@ -10,6 +10,13 @@ namespace SSMP.Animation.Effects;
 /// Abstract base class for the animation effect of down spikes.
 /// </summary>
 internal class DownSpike : SlashBase {
+    /// <summary>
+    /// Static instance for access by multiple animation clips in <see cref="AnimationManager"/>.
+    /// </summary>
+    private static DownSpike? _instance;
+    /// <inheritdoc cref="_instance" />
+    public static DownSpike Instance => _instance ??= new DownSpike();
+    
     /// <inheritdoc/>
     public override void Play(GameObject playerObject, CrestType crestType, byte[]? effectInfo) {
         if (effectInfo == null || effectInfo.Length < 1) {
@@ -26,7 +33,7 @@ internal class DownSpike : SlashBase {
             return;
         }
 
-        if (crestType is CrestType.Witch or CrestType.Architect) {
+        if (crestType is CrestType.Witch or CrestType.Architect || crestType.IsSeafarer()) {
             Play(playerObject, SlashType.Down, crestType, slashEffects);
         } else {
             Play(playerObject, SlashType.DownSpike, crestType, slashEffects);

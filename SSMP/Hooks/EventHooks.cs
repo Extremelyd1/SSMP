@@ -213,7 +213,7 @@ public static class EventHooks {
     /// Event that executes when HeroController.Die is called
     /// The first parameter is nonLethal, the second is frostDeath.
     /// </summary>
-    public static event Action<bool, bool>? HeroControllerDie;
+    public static event Action<bool, HeroController.DeathTypes>? HeroControllerDie;
 
     /// <summary>
     /// Event that is called when HeroController.UseLavaBell is called.
@@ -561,14 +561,14 @@ public static class EventHooks {
     }
 
     private static IEnumerator OnHeroControllerDie(
-        Func<HeroController, bool, bool, IEnumerator> orig,
+        Func<HeroController, bool, HeroController.DeathTypes, IEnumerator> orig,
         HeroController self,
         bool nonLethal,
-        bool frostDeath
+        HeroController.DeathTypes deathTypes
     ) {
-        HeroControllerDie?.Invoke(nonLethal, frostDeath);
+        HeroControllerDie?.Invoke(nonLethal, deathTypes);
 
-        return orig(self, nonLethal, frostDeath);
+        return orig(self, nonLethal, deathTypes);
     }
 
     private static void OnUseLavaBell(Action<HeroController> orig, HeroController self) {

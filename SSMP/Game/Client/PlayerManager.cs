@@ -558,6 +558,13 @@ internal class PlayerManager : IPlayerManager {
         }
 
         nameObject.SetActive(_serverSettings.DisplayNames);
+
+        // The local player container flips scale when walking and can also get parented to other objects that have
+        // differing scales. This component remedies that, but does not initialize correctly, so we set the
+        // 'selfTransform' again as a fix
+        if (playerContainer.name.StartsWith("Hero_Hornet")) {
+            nameObject.GetComponent<KeepWorldScalePositive>().selfTransform = nameObject.transform;
+        }
     }
 
     /// <summary>
