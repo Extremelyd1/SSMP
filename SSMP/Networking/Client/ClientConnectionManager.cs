@@ -17,24 +17,9 @@ namespace SSMP.Networking.Client;
 /// </remarks>
 internal class ClientConnectionManager : ConnectionManager {
     /// <summary>
-    /// The client-side chunk sender used to handle sending chunks.
-    /// </summary>
-    private readonly ChunkSender _chunkSender;
-
-    /// <summary>
-    /// The client-side chunk received used to receive chunks.
-    /// </summary>
-    private readonly ChunkReceiver _chunkReceiver;
-
-    /// <summary>
     /// Event that is called when server info is received from the server we are trying to connect to.
     /// </summary>
     public event Action<ServerInfo>? ServerInfoReceivedEvent;
-
-    /// <summary>
-    /// Whether post-setup chunked addon payloads are allowed to be dispatched yet.
-    /// </summary>
-    public bool AllowAddonChunks { get; set; }
 
     /// <summary>
     /// Construct the connection manager with the given packet manager and chunk sender, and receiver instances.
@@ -44,15 +29,12 @@ internal class ClientConnectionManager : ConnectionManager {
         PacketManager packetManager,
         ChunkSender chunkSender,
         ChunkReceiver chunkReceiver
-    ) : base(packetManager) {
-        _chunkSender = chunkSender;
-        _chunkReceiver = chunkReceiver;
-
+    ) : base(packetManager, chunkSender) {
         packetManager.RegisterClientConnectionPacketHandler<ServerInfo>(
             ClientConnectionPacketId.ServerInfo,
             OnServerInfoReceived
         );
-        _chunkReceiver.ChunkReceivedEvent += OnChunkReceived;
+        chunkReceiver.ChunkReceivedEvent += OnChunkReceived;
     }
 
     /// <summary>
@@ -86,7 +68,7 @@ internal class ClientConnectionManager : ConnectionManager {
 
         // All transports use ChunkSender for connection packets.
         // This same chunk path is intentionally reused later for oversized addon payloads.
-        _chunkSender.EnqueuePacket(packet);
+        ChunkSender.EnqueuePacket(packet);
     }
 
     /// <summary>
@@ -129,15 +111,9 @@ internal class ClientConnectionManager : ConnectionManager {
         }
 
         var chunkAddonData = (ChunkAddonData) chunkAddonDataRaw;
-        if (!ClientConnectionPacket.AddonPacketInfoDict.TryGetValue(chunkAddonData.AddonId, out var addonPacketInfo)) {
-            Logger.Warn($"Received chunked addon payload for unknown addon ID {chunkAddonData.AddonId}");
-            return;
-        }
+        var addonPacketData = ReadAddonChunk(ClientConnectionPacket.AddonPacketInfoDict, chunkAddonData);
+        if (addonPacketData == null) return;
 
-        var packetDataInstance = addonPacketInfo.PacketDataInstantiator.Invoke(chunkAddonData.PacketId);
-        packetDataInstance.ReadData(new Packet.Packet(chunkAddonData.Payload));
-        PacketManager.HandleClientAddonPacketSingle(
-            chunkAddonData.AddonId, chunkAddonData.PacketId, packetDataInstance
-        );
+        PacketManager.HandleClientAddonPacketSingle(chunkAddonData.AddonId, chunkAddonData.PacketId, addonPacketData);
     }
 }
